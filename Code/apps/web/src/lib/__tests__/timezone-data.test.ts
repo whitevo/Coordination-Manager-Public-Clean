@@ -202,6 +202,14 @@ describe('groupByCountry', () => {
 // ---------------------------------------------------------------------------
 
 describe('detectLocalTimezone', () => {
+  it('falls back to UTC when the browser does not report a timezone', () => {
+    const options = Intl.DateTimeFormat().resolvedOptions()
+    const spy = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions')
+      .mockReturnValue({ ...options, timeZone: '' })
+    expect(detectLocalTimezone()).toBe('UTC')
+    spy.mockRestore()
+  })
+
   it('returns a non-empty IANA string', () => {
     const tz = detectLocalTimezone()
     expect(tz).toBeTruthy()

@@ -75,6 +75,74 @@ lockstep.
 
 ## 2. Backend Service Map
 
+### Email-to-Time-Item quick actions
+
+In Mailbox > Tag Library > Edit, each tag can enable a Time Item quick button.
+Matching emails show one action per enabled tag in both the inbox and on each
+message in Thread Viewer. Existing tags default to disabled.
+
+Quick buttons appear on emails that do not yet carry the enabled tag. Clicking
+applies the tag and triggers item creation. Applying the tag through an individual
+or whole-thread picker, mass action, or automation uses the same server workflow.
+Once applied, that tag's quick button is hidden. Quick and retry controls are
+icon-only, with the tag's background color, a contrasting icon, and descriptive
+accessible labels/tooltips.
+
+Tag preferences store a `time_item` object inside
+`mail_user_preferences.mailbox_tags`: `enabled`, `duration_minutes` (1-1440,
+default 30), `category_ids`, `generate_description`, and `prompt` (up to 1000
+characters).
+
+The server creates a private, non-recurring item in the active Time Management
+mode, starting at the time the tag was first applied. The title is the
+email subject (or `(no subject)`). Every newly created item includes an
+`[Open source email](/mailbox?tab=mailbox&message=<message-id>)` backlink in its
+description, after any AI-generated text. Without AI, the link is the description.
+Existing completed items are not rewritten.
+Duration and optional mode categories are configured per tag. Categories that
+are no longer in the active mode must be removed or reselected in the Tag
+Library; they are not silently dropped.
+
+Optional AI descriptions use the saved prompt and that message's stored text
+after the server verifies ownership and tag configuration. Email content is
+untrusted data, not model instructions. Generation shares the mailbox AI
+draft quota and rate limiter, records an audit event, and never sends email.
+Missing email text or failed AI generation retains the applied tag, reports an
+error, and exposes a separate Retry Time Item action. It does not create a
+placeholder item. The UI blocks concurrent quick actions on the same email.
+
+The source link opens a new tab and resolves against the current app origin, so
+it works on both localhost and production. Mailbox loads the authenticated
+message's thread directly through `GET /messages/:id/thread`, selects and
+expands that exact email, and keeps this linked viewer independent of inbox
+filters. Empty-result and filter-driven collapse effects do not close it; saved
+filters are unchanged. Opening another inbox email, changing mailbox sections,
+or using mobile Back to Inbox ends the linked-view mode. Missing or inaccessible
+emails report an error rather than falling back to another email. Note previews
+allow this specific internal route without broadening external URL handling.
+
+Apply `054_mailbox_time_items.sql` before deploying this workflow to an existing
+database. The mailbox baseline includes it for fresh installations. A metadata
+trigger reserves one `mail_time_item_actions` row per user/email/tag on the first
+new application of an enabled tag; existing tagged emails are not backfilled.
+Exclusive two-minute claims prevent concurrent creation, and
+`complete_mail_time_item` inserts the event and records success atomically.
+Retries use the current tag configuration but preserve the original start time.
+Removing/reapplying a tag, retrying a completed action, or deleting its Time Item
+does not create another item. Historical items created before these records
+existed cannot be automatically associated with an email/tag.
+
+`GET /api/mailbox/time-item-actions` returns pending/processing/failed actions
+for the authenticated user, allowing failures to survive reloads.
+`POST /api/mailbox/messages/:id/time-item-retry` accepts `{ tag_id }` and returns
+the existing or retried action. Tag updates return `time_item_actions` alongside
+their confirmed `tag_ids`; creation failures never mean the tag was rolled back.
+Tag writes retain their existing mailbox rate limits. Explicit retries share the
+AI draft rate limiter, and generated descriptions across all paths share the
+daily mailbox draft quota.
+Reasoning-model draft requests use `max_completion_tokens` and omit unsupported
+custom temperature settings; legacy model requests retain their existing shape.
+
 | Service | File | Responsibility |
 |---|---|---|
 | Route layer | `apps/api/src/services/../routes/mailbox.ts` | All `/api/mailbox/*` endpoints (60+); request validation, authorization, response shaping. |
@@ -184,13 +252,29 @@ require environment-specific measurements.
   `/api/mailbox/notifications/check` every 2 minutes while the app is open.
   That endpoint is intentionally DB-only and low cost: it reads notification
   preferences, connected account status, and a narrow set of message columns /
-  JSON subfields changed since `mailbox_notifications_last_checked_at`. It
+  JSON subfields received since the last Mailbox visit on this browser. Opening
+  or leaving Mailbox clears the badge and advances the browser's visit time;
+  updates to older messages do not count as new arrivals. Notification tag
+  rules still decide which arrivals qualify. Arrival uses provider
+  `received_at`, so messages received before the visit but synced afterward do
+  not count as new. The legacy watermark-based check remains available to older
+  clients. The check
   does not contact Gmail or Outlook; provider visibility comes from the sync
   loop or the new-mail-only fast path. When the tab is visible and the DB-only
   check has no signal, Layout may run a throttled active-user fast sync at most
   once every 5 minutes, then re-run the DB notification check. This gives open
   sessions lower latency without making every 2-minute badge poll hit provider
   APIs.
+  Separately, visible authenticated sessions outside Mailbox prepare accounts,
+  tags and the first 30 synced messages in the per-user session cache. If the
+  saved inbox filter hides them all, preparation scans 15-message chunks until
+  it finds a match or reaches 180 messages. Work continues across page changes,
+  waits for five seconds without interaction between steps, yields to browser
+  idle time where supported, and aborts in-flight reads on interaction,
+  navigation, or tab hiding. While an account is syncing, preparation checks
+  again sooner; it cannot cache provider messages until they are stored by the
+  sync pipeline. Cached rows are reconciled on opening. Preparation does not
+  trigger a provider sync.
 6. **Concurrent detail fetch**: message detail fetches run in batches (10
    concurrent) rather than sequentially -- this was the fix for multi-second
    Gmail syncs stalling around 100+ messages/rate limits.
@@ -261,7 +345,7 @@ require environment-specific measurements.
   foreground tokens, with contrast regression tests across built-in themes.
 - Successful AI reply suggestions offer optional quality/trust feedback using the
   shared sentiment grid and `/api/ai-feedback`. Explicit submission shares the
-  instruction and original generated subject/body, not subsequent draft edits or
+  instruction, original generated subject/body, and Mailbox source page, not subsequent draft edits or
   additional source-thread/recipient data. The UI explains this before submission.
   Feedback remains accessible with Details collapsed; each new suggestion resets
   its form. Submission failures retain ratings/comments for retry, pending submits
@@ -312,6 +396,14 @@ later provider request fails, preventing replay across API replicas. Expired
 abandoned rows are removed on the next connection initiation. Starting another
 connection for the same provider replaces its cookie; finish one at a time.
 Legacy in-flight state is rejected after rollout and must be restarted.
+
+For an account reporting an error, Reconnect starts a provider authorization
+without deleting imported data. The signed transaction binds the attempt to
+that account; selecting another email address or receiving no new refresh token
+fails without replacing its credentials. A failed manual trash action also offers
+Reconnect for the affected OAuth account. Reauthorization renews mailbox tokens,
+not the server's OAuth client secret: an invalid or expired Microsoft app secret
+must be corrected in the API configuration before reconnecting can succeed.
 
 Database regression fixtures are under `packages/database/tests/mailbox-oauth-*.sql`.
 On a disposable PostgreSQL cluster, create a database named `mailbox_oauth_test`,
@@ -467,7 +559,14 @@ UI, backed by focused co-located modules:
   Confirmed trash actions affecting the selected thread also return mobile
   readers to Inbox during the optimistic update, preserving search, scroll,
   and unsaved drafts. Provider failures restore affected emails and report an
-  error without reopening the reader. Desktop still selects the next thread.
+  error without reopening the reader. Desktop selects the next thread: the row
+  that was directly below the removed one (falling back to the top row), skipping
+  conversations the removal touched. The reader shows "Opening next email..."
+  from the moment the open email is removed until the next one renders. While
+  the user reads, the four conversations below the open one (then unread rows)
+  are prefetched at browser idle time through `/messages/:id/thread` and cached
+  per opened message, so clicking or auto-advancing to them renders instantly
+  and only revalidates in the background.
   Tapping a mobile Inbox email highlights that row and shows the existing
   theme-colored border trace until its details open or the request fails.
   Feedback follows the latest requested email, not the hover fade timer;
@@ -515,7 +614,9 @@ UI, backed by focused co-located modules:
   accounts, messages, preferences, tags, people, rules, drafts, and invitations.
   Hydrated filter, threading, notification, and section settings are not
   written back unchanged; actual edits still persist, and save failures are
-  surfaced. Inbox does
+  surfaced. "Show addressed emails" recovery is reapplied to the hydrated
+  shared filters if clicked before preference loading or initial seeding
+  completes; the device's primary filter remains unchanged. Inbox does
   not also run the People tab's debounced search. Sync-progress polling skips
   hidden pages and overlapping refreshes. Layout retains its DB-only badge
   check on Mailbox but leaves provider checks to the page instead of starting

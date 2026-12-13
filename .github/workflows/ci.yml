@@ -49,6 +49,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test security audit
+        run: pwsh -NoProfile -File ../scripts/test-security-check.ps1
+
       - name: Audit high and critical (OSV)
         run: pwsh -NoProfile -File ../scripts/security-check.ps1 -SkipMonorepoTests -SkipGitleaks
 

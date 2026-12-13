@@ -23,6 +23,7 @@ description: Guides the core calendar domain - calendar config and hash URLs, av
    - Anonymous usernames MUST be allowed (no auth for guests on the `/join/:hash` route); `username` is client-supplied, `user_id` is set only from the verified JWT
    - By design, anyone with the hash can add or remove slots under any username (no per-participant ownership check) so groups can adjust each other's entries; do not add one unless asked
    - Import: `ImportAvailabilityModal` copies the user's past availability from other calendars (`GET /api/availability/user/past`), not iCal
+   - Type switch (Any Week <-> Dates) goes only through `changeCalendarSlotFormat()` (`services/calendar-format.ts`, RPC `change_calendar_slot_format`, migration 050), which converts all rows in one transaction (to Any Week: weekday union on the `customStartDate` week; to Dates: repeat inside the range only). Every availability writer must set `slot_format` from the config it read (`slotFormatForConfig`) and map DB error `CM409` to HTTP 409 `CALENDAR_FORMAT_CHANGED`; web clients send `any_week` and reload on that 409
 
 3. **Meetings with recurrence** (routes `Code/apps/api/src/routes/meetings.ts`):
    - Meeting: `{ id, calendar_id, title, description, start_time, end_time, duration_minutes, meeting_link, time_slots, recurrence_rule (JSONB) }`; `start_time`/`end_time` are plain TIMESTAMP, treated as UTC

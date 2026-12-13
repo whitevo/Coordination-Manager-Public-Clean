@@ -121,7 +121,9 @@ process.stdout.write(JSON.stringify(packages))
       throw "node inventory extraction failed with exit code $LASTEXITCODE"
     }
 
-    return $inventoryJson | ConvertFrom-Json
+    foreach ($package in ($inventoryJson | ConvertFrom-Json)) {
+      Write-Output $package
+    }
   }
   finally {
     if (Test-Path $packagesJsonPath) {
@@ -138,7 +140,13 @@ function Get-OsvSeverity {
 
   $databaseSeverity = $Vulnerability.database_specific.severity
   if ($databaseSeverity) {
-    return $databaseSeverity.ToString().ToUpperInvariant()
+    switch ($databaseSeverity.ToString().ToUpperInvariant()) {
+      'LOW' { return 'LOW' }
+      'MODERATE' { return 'MEDIUM' }
+      'MEDIUM' { return 'MEDIUM' }
+      'HIGH' { return 'HIGH' }
+      'CRITICAL' { return 'CRITICAL' }
+    }
   }
 
   $severityEntries = @()
@@ -146,27 +154,41 @@ function Get-OsvSeverity {
     $severityEntries = @($Vulnerability.severity)
   }
 
+  $highestScore = $null
+  $unclassifiedScore = $false
   foreach ($entry in $severityEntries) {
     $score = $entry.score
-    if (-not $score) {
+    if ($null -eq $score) {
+      $unclassifiedScore = $true
       continue
     }
 
     if ($score -match '^(?<numeric>\d+(?:\.\d+)?)$') {
       $numericScore = [double]$Matches.numeric
-      if ($numericScore -ge 9.0) { return 'CRITICAL' }
-      if ($numericScore -ge 7.0) { return 'HIGH' }
-      if ($numericScore -ge 4.0) { return 'MEDIUM' }
-      return 'LOW'
+      if ($numericScore -ge 0 -and $numericScore -le 10) {
+        if ($null -eq $highestScore -or $numericScore -gt $highestScore) {
+          $highestScore = $numericScore
+        }
+        continue
+      }
     }
+    $unclassifiedScore = $true
+  }
+
+  if ($null -ne $highestScore) {
+    if ($highestScore -ge 9.0) { return 'CRITICAL' }
+    if ($highestScore -ge 7.0) { return 'HIGH' }
+    if ($unclassifiedScore) { return 'UNKNOWN' }
+    if ($highestScore -ge 4.0) { return 'MEDIUM' }
+    return 'LOW'
   }
 
   return 'UNKNOWN'
 }
 
 function Invoke-OsvHighCriticalAudit {
-  $inventory = Get-NodeJsonPackageInventory
-  if (-not $inventory -or $inventory.Count -eq 0) {
+  $inventory = @(Get-NodeJsonPackageInventory)
+  if ($inventory.Count -eq 0) {
     throw 'No package inventory could be collected from pnpm list'
   }
 
@@ -180,7 +202,7 @@ function Invoke-OsvHighCriticalAudit {
 
     foreach ($pkg in $chunk) {
       if (-not $pkg.name -or -not $pkg.version) {
-        continue
+        throw 'Package inventory contains an entry without a name or version'
       }
 
       $queries += @{
@@ -199,9 +221,16 @@ function Invoke-OsvHighCriticalAudit {
     $body = @{ queries = $queries } | ConvertTo-Json -Depth 8 -Compress
     $response = Invoke-RestMethod -Method Post -Uri $osvQueryBatchUrl -ContentType 'application/json' -Body $body
 
+    if ($null -eq $response -or $null -eq $response.results -or @($response.results).Count -ne $queries.Count) {
+      throw "OSV returned an incomplete batch response for $($queries.Count) package queries"
+    }
+
     for ($index = 0; $index -lt $queries.Count; $index++) {
       $result = $response.results[$index]
-      if (-not $result -or -not $result.vulns) {
+      if ($null -eq $result) {
+        throw "OSV returned an empty result for package query $index"
+      }
+      if (-not $result.vulns) {
         continue
       }
 
@@ -222,6 +251,7 @@ function Invoke-OsvHighCriticalAudit {
 
   $detailCache = @{}
   $highOrCritical = New-Object System.Collections.Generic.List[object]
+  $unknownSeverity = New-Object System.Collections.Generic.List[object]
   foreach ($finding in $findings) {
     if (-not $detailCache.ContainsKey($finding.vulnId)) {
       $detailCache[$finding.vulnId] = Invoke-RestMethod -Method Get -Uri ($osvVulnUrlBase + $finding.vulnId)
@@ -229,6 +259,10 @@ function Invoke-OsvHighCriticalAudit {
 
     $detail = $detailCache[$finding.vulnId]
     $severity = Get-OsvSeverity -Vulnerability $detail
+    if ($severity -eq 'UNKNOWN') {
+      $unknownSeverity.Add($finding)
+      continue
+    }
     if ($severity -ne 'HIGH' -and $severity -ne 'CRITICAL') {
       continue
     }
@@ -242,19 +276,29 @@ function Invoke-OsvHighCriticalAudit {
     })
   }
 
-  if ($highOrCritical.Count -eq 0) {
+  if ($highOrCritical.Count -eq 0 -and $unknownSeverity.Count -eq 0) {
     Write-Host 'OSV audit found no high or critical advisories.'
     return
   }
 
-  Write-Host 'OSV audit found high or critical advisories:' -ForegroundColor Yellow
-  $highOrCritical |
-    Sort-Object severity, packageName, vulnerabilityId -Unique |
-    ForEach-Object {
-      Write-Host ("- [{0}] {1}@{2} -> {3} ({4})" -f $_.severity, $_.packageName, $_.packageVersion, $_.vulnerabilityId, $_.summary)
-    }
+  if ($highOrCritical.Count -gt 0) {
+    Write-Host 'OSV audit found high or critical advisories:' -ForegroundColor Yellow
+    $highOrCritical |
+      Sort-Object severity, packageName, vulnerabilityId -Unique |
+      ForEach-Object {
+        Write-Host ("- [{0}] {1}@{2} -> {3} ({4})" -f $_.severity, $_.packageName, $_.packageVersion, $_.vulnerabilityId, $_.summary)
+      }
+  }
+  if ($unknownSeverity.Count -gt 0) {
+    Write-Host 'OSV advisories with unrecognized severity require review:' -ForegroundColor Yellow
+    $unknownSeverity |
+      Sort-Object packageName, vulnId -Unique |
+      ForEach-Object {
+        Write-Host ("- [UNKNOWN] {0}@{1} -> {2}" -f $_.packageName, $_.packageVersion, $_.vulnId)
+      }
+  }
 
-  throw "OSV audit found $($highOrCritical.Count) high/critical advisory matches"
+  throw "OSV audit found $($highOrCritical.Count) high/critical and $($unknownSeverity.Count) unclassified advisory matches"
 }
 
 function Get-GitCommitHash {
@@ -481,7 +525,7 @@ if (-not $SkipGitleaks) {
         $baselineFlag = @('--baseline-path', (Join-Path $root '.gitleaks-baseline.json'))
       }
 
-      $gitleaksArgs = @('detect', '--source', '.', '--verbose')
+      $gitleaksArgs = @('detect', '--source', '.', '--verbose', '--redact')
       if ($scanPlan.LogOpts) {
         $gitleaksArgs += @('--log-opts', $scanPlan.LogOpts)
       }

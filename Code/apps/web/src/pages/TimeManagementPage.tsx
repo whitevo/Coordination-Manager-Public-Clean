@@ -2,31 +2,38 @@ import { mergeFetchedEventsWithLocalState, reuseUnchangedEvents, type TimeItemRe
 import { ConditionalRecurrenceIcon } from '@/components/conditional-recurrence-icon'
 import { TimeItemRecurrenceStatus } from '@/components/time-item-recurrence-status'
 import { MarkdownComposer } from '@/components/lazy-time-management-editor'
+import { RecurrenceEditor } from '@/components/recurrence-editor'
+import { formatRecurrenceSummary } from '@/lib/recurrence'
 import { getWeekEventWindow, isEventInWindow, type UserEventWindow } from '@/lib/user-event-window'
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { useNavigate } from 'react-router-dom'
 import { addDays, addMonths, addYears, addWeeks, eachDayOfInterval, endOfMonth, format, isSameDay, startOfDay, startOfMonth, startOfWeek, subMonths, subWeeks } from 'date-fns'
-import { AlertTriangle, Calendar, CalendarDays, CheckCircle2, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ChevronUp, Clock3, Copy, GripVertical, Info, Lock, Loader2, MapPin, Maximize2, Palette, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Repeat2, Save, Scissors, Send, Tag, Trash2, Unplug, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { AlertTriangle, Calendar, CalendarDays, CheckCircle2, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ChevronUp, Clock3, Copy, GripVertical, Info, Lock, Loader2, MapPin, Maximize2, Palette, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Repeat2, Save, Scissors, Send, Tag, Trash2, Unplug, X } from 'lucide-react'
 import { apiClient, dedupedGet } from '../lib/api-client'
 import { getSessionCacheValue, isSessionCacheFresh, setSessionCacheValue } from '../lib/session-data-cache'
 import { useAuth } from '../contexts/AuthContext'
 import { useAiAssistant } from '../contexts/AiAssistantContext'
 import { buildAiEvaluation, isMutationRequest, type AiRetryRequest } from '../lib/ai-evaluation'
+import { isCoordinationCalendarCreationRequest } from '../lib/ai-calendar-handoff'
 import { LeftPanelPortal } from '../contexts/LayoutContext'
 import TimezoneSelector from '../components/TimezoneSelector'
 import ColorGridPicker from '../components/ColorGridPicker'
 import TimeGridPicker from '../components/time-grid-picker'
 import ConfirmDialog from '../components/ConfirmDialog'
-import { Button, Disclosure, IconButton, SegmentedControl, Switch, ToggleButton } from '../components/ui'
+import { Button, CountBadge, Disclosure, IconButton, SegmentedControl, Switch, ToggleButton } from '../components/ui'
 import { Dialog } from '../components/ui/Dialog'
 import { OVERLAY_LAYER_CLASS, OVERLAY_SCRIM, isTopOverlay, pushOverlay } from '../lib/overlay-layers'
 import { useOverlayLayer } from '../lib/use-overlay-layer'
+import { useNavigationGuard } from '../hooks/use-navigation-guard'
 import { clampTopBelowObstruction } from '../lib/top-obstruction'
 import { getRecurringEventStartsInRange, splitRecurringEventRule, type RecurringEditScope } from '../lib/recurrence'
 import GoogleSyncStatus, { type GoogleLinkStatus } from '../components/google-sync-status'
-import { buildDiffuseTimeBackgroundFill, findTimeItemDurationByTitle, inferRequestedTimezoneForAiResponse, isExplicitPrimaryTimezoneChangeRequest } from './time-management-page-helpers'
+import { DiscordEventExport } from '@/components/discord-event-export'
+import { buildDiffuseTimeBackgroundFill, inferRequestedTimezoneForAiResponse, isExplicitPrimaryTimezoneChangeRequest } from './time-management-page-helpers'
+import { calculateScheduledDuration, calculateScheduleSummary, getDurationRange, getDurationRequest, getScheduleSummaryRange, getScheduleSummaryRequest, hasUnsupportedDurationTimezone, type DurationWindowResponse } from './time-management-ai-duration'
 import { normalizeTimeManagementAiAccess } from './time-management-ai-access'
-import { adjustTimeRangeEdge, getTimeRangeDaySegments, normaliseTimeRangeToWeek } from './time-management-time-adjustment'
+import { adjustTimeRangeEdge, getDraggedTimeRange, getDragSelectionDay, getTimeRangeDaySegments, normaliseTimeRangeToWeek } from './time-management-time-adjustment'
 import {
   canStepZoomLevel,
   DAY_ZOOM_LEVELS,
@@ -52,6 +59,7 @@ import { useDismissOnlyGesture } from '../hooks/use-dismiss-only-gesture'
 import { useMobileNavigationPanelDismiss } from '../hooks/use-mobile-navigation-panel-dismiss'
 import { createTouchSelectGate } from '../lib/touch-select-gate'
 import { isSafeUrl } from '../lib/calendar-utils'
+import { isMailboxMessageLink } from '@/lib/mailbox-links'
 import { convertUtcTimeToTimezoneOnDate, detectDstTransitions, getTimezoneAbbrOnDate, getCurrentTimeInTimezone, findTimezone } from '../lib/timezone-data'
 import { computeDayLayout, type LayoutEvent } from '../lib/calendarOverlapLayout'
 import type { RecurrenceRule, RecurrenceType, RecurrenceUnit, RecurrenceEndType } from '../lib/recurrence'
@@ -120,13 +128,13 @@ interface SyncCalendar {
   color: string
   enabled: boolean
   sourceType: 'app' | 'external'
-  externalKind?: 'google_oauth' | 'google_public_url'
+  externalKind?: 'google_oauth' | 'google_public_url' | 'discord_events'
   secondaryLabel?: string
 }
 
 interface ConnectedCalendarSource {
   id: string
-  source_type: 'google_oauth' | 'google_public_url'
+  source_type: 'google_oauth' | 'google_public_url' | 'discord_events'
   google_email: string | null
   public_url: string | null
   display_name: string
@@ -141,7 +149,7 @@ interface SyncImportsResponse {
   deleted?: number
   totalFound?: number
   results?: Array<{
-    sourceType: 'google_oauth' | 'google_public_url' | 'coordination_calendar'
+    sourceType: 'google_oauth' | 'google_public_url' | 'coordination_calendar' | 'discord_events'
     sourceId: string
     inserted: number
     updated: number
@@ -200,6 +208,16 @@ type PendingUnsavedAction =
   | { type: 'switch-item'; itemId: string }
   | { type: 'new-selection'; dayIndex: number; minute: number }
   | { type: 'create-new-item'; dayIndex: number; minute: number }
+  | { type: 'leave-page'; proceed: () => void }
+
+function getPendingUnsavedActionMessage(action: PendingUnsavedAction): string {
+  switch (action.type) {
+    case 'switch-item': return 'Save this item before switching to another one?'
+    case 'create-new-item': return 'Save this item before creating a new time item?'
+    case 'leave-page': return 'Save this item before leaving Time Management? Unsaved edits are lost when you leave.'
+    default: return 'Save this item before creating a new selection?'
+  }
+}
 
 interface PendingUnsavedAnchor {
   x: number
@@ -408,12 +426,19 @@ interface TimeManagementAiAction {
   enabled?: boolean
   expanded?: boolean
   sourceName?: string
+  title?: string
+  date?: string
+  description?: string
+  categoryLabel?: string
+  meetingLink?: string
+  recurrence?: string
 }
 
 interface TimeManagementAiResponse {
   actions?: TimeManagementAiAction[]
   explanation?: string
   summary?: string
+  needsClarification?: boolean
   remaining?: number
   limit?: number
   systemPrompt?: string
@@ -429,10 +454,101 @@ function isTimeItemSearchRequest(message: string): boolean {
     && /\b(link|links|url|urls|miro|board|notes?|description|time items?|calendar items?)\b/.test(lower)
 }
 
-function isTimeItemDurationRequest(message: string): boolean {
+// Creating time items through the AI is approval-gated: the model only ever
+// proposes an item, and the proposal is created solely from these local
+// approve/cancel replies -- never directly from a model action.
+interface PendingAiTimeItemProposal {
+  title: string
+  description: string | null
+  startIso: string
+  endIso: string
+  categoryIds: string[]
+  meetingLink: string | null
+  recurrence: 'none' | 'weekly' | 'daily'
+  recurrenceEndDate?: string
+}
+
+const AI_TIME_ITEM_APPROVE_PROMPT = 'Approve: create the proposed time item'
+const AI_TIME_ITEM_CANCEL_PROMPT = 'Cancel: discard the proposed time item'
+
+function isAiTimeItemApprovalMessage(message: string): boolean {
+  const lower = message.trim().toLowerCase()
+  return lower === AI_TIME_ITEM_APPROVE_PROMPT.toLowerCase() || /^(approve|yes|confirm)\b/.test(lower)
+}
+
+function isAiTimeItemCancelMessage(message: string): boolean {
+  const lower = message.trim().toLowerCase()
+  return lower === AI_TIME_ITEM_CANCEL_PROMPT.toLowerCase() || /^(cancel|no|discard)\b/.test(lower)
+}
+
+const TIME_ITEM_REQUEST_EXCLUSIONS = /\b(background|backgrounds|period|periods|category|categories|mode|modes|source|sources)\b/
+
+function isTimeItemCreateRequest(message: string): boolean {
   const lower = message.toLowerCase()
-  return /\b(hours?|duration|time spent|how long|total time)\b/.test(lower)
-    && /\b(how many|total|spent|worked|developed|time)\b/.test(lower)
+  return /\b(add|create|insert|schedule|make|put)\b/.test(lower)
+    && /\b(time[- ]?items?|meetings?)\b/.test(lower)
+    && !TIME_ITEM_REQUEST_EXCLUSIONS.test(lower)
+}
+
+function requestsDailyTimeItem(message: string, history: Array<{ role: 'user' | 'assistant'; content: string }> = []): boolean {
+  const mentionsRecurrence = /\b(daily|every(?:t)?\s+day|everyday|weekly|every\s+week)\b/i
+  const lastMessage = history.at(-1)
+  const previousUser = history.slice(0, -1).reverse().find(entry =>
+    entry.role === 'user' && isTimeItemCreateRequest(entry.content))
+  const context = !mentionsRecurrence.test(message) && lastMessage?.role === 'assistant'
+    && (lastMessage.content.includes('?') || lastMessage.content.startsWith('To prepare a daily time item,'))
+    ? `${previousUser?.content ?? ''} ${message}`
+    : message
+  return /\b(daily|every(?:t)?\s+day|everyday)\b/i.test(context)
+}
+
+function getDailyCreationDetails(message: string, history: Array<{ role: 'user' | 'assistant'; content: string }> = []): string | null {
+  if (isTimeItemCreateRequest(message) && requestsDailyTimeItem(message)) return message
+  if (isTimeItemCreateRequest(message) || isTimeItemEditRequest(message)) return null
+  const last = history.at(-1)
+  if (last?.role !== 'assistant' || (!last.content.includes('?') && !last.content.startsWith('To prepare a daily time item,'))) return null
+  if (/\b(weekly|every\s+week)\b/i.test(message)) return null
+  for (let index = history.length - 2; index >= 0; index--) {
+    const entry = history[index]
+    if (entry.role === 'user' && isTimeItemCreateRequest(entry.content) && requestsDailyTimeItem(entry.content)) {
+      return [...history.slice(index).filter(item => item.role === 'user').map(item => item.content), message].join(' ')
+    }
+  }
+  return null
+}
+
+function missingDailyCreationDetails(text: string): string[] {
+  const hasStartDate = /\b(?:\d{4}-\d{2}-\d{2}|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2})\b/i.test(text)
+  const times = text.match(/\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/gi) ?? []
+  const timeText = text.replace(/\b\d{4}-\d{2}-\d{2}\b/g, '')
+  const hasTimeRange = /\b\d{1,2}(?::[0-5]\d)?\s*(?:am|pm)?\s*(?:to|until|-)\s*\d{1,2}(?::[0-5]\d)?(?:\s*(?:am|pm))?\b/i.test(timeText)
+  const hasDuration = /\b(?:\d+(?:\.\d+)?|one|two|half(?:\s+an?)?)\s*(?:minutes?|mins?|hours?|hrs?|m|h)\b/i.test(text) || times.length >= 2 || hasTimeRange
+  return [...(!hasStartDate ? ['start date'] : []), ...(!hasDuration ? ['duration or end time'] : [])]
+}
+
+// Editing/moving/deleting existing items is not an AI capability; answer these
+// deterministically so the user gets accurate manual steps instead of a
+// self-check failure and a wasted retry.
+function isTimeItemEditRequest(message: string): boolean {
+  const lower = message.toLowerCase()
+  return /\b(move|reschedule|delete|remove|edit|rename|resize|shorten|extend|change|update)\b/.test(lower)
+    && /\btime[- ]?items?\b/.test(lower)
+    && !TIME_ITEM_REQUEST_EXCLUSIONS.test(lower)
+}
+
+/** Convert a YYYY-MM-DD date plus HH:MM wall time at a fixed UTC offset to a UTC ISO string. */
+function zonedDateTimeToUtcIso(date: string, time: string, offsetMinutes: number): string | null {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
+  const timeMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(time)
+  if (!dateMatch || !timeMatch) return null
+  const utcMs = Date.UTC(
+    Number(dateMatch[1]),
+    Number(dateMatch[2]) - 1,
+    Number(dateMatch[3]),
+    Number(timeMatch[1]),
+    Number(timeMatch[2]),
+  ) - offsetMinutes * 60_000
+  return new Date(utcMs).toISOString()
 }
 
 const removeDuplicateResponseSections = (text: string) => {
@@ -636,21 +752,6 @@ function normaliseRecurrenceRule(value: unknown): RecurrenceRule {
   }
 }
 
-function formatRecurrenceSummary(rule: RecurrenceRule | null | undefined): string {
-  if (!rule || rule.type === 'none') return 'Does not repeat'
-  if (rule.type === 'weekly') return 'Weekly'
-  if (rule.type === 'biweekly') return 'Bi-weekly'
-  if (rule.type === 'monthly') return 'Monthly'
-  if (rule.type === 'monthlyWeek') {
-    const weekLabels = ['1st', '2nd', '3rd', '4th']
-    const weeks = rule.monthWeeks && rule.monthWeeks.length > 0 ? rule.monthWeeks : []
-    return weeks.length > 0 ? `Monthly (${weeks.map((w) => weekLabels[w - 1] || `${w}th`).join(', ')} wk)` : 'Monthly (by week)'
-  }
-  const interval = rule.interval || 1
-  const unit = rule.unit || 'week'
-  return `Every ${interval} ${unit}${interval === 1 ? '' : 's'}`
-}
-
 function getUtcDateKey(date: Date): string {
   return date.toISOString().slice(0, 10)
 }
@@ -667,21 +768,12 @@ function getNeighborWeekStarts(weekStart: Date): Date[] {
   return Array.from({ length: WEEK_WINDOW_CACHE_RADIUS * 2 + 1 }, (_, index) => addWeeks(weekStart, index - WEEK_WINDOW_CACHE_RADIUS))
 }
 
-function getRecurrenceWeekdayIndex(date: Date): number {
-  const jsDay = date.getUTCDay()
-  return jsDay === 0 ? 6 : jsDay - 1
-}
-
-/** Which occurrence (1st, 2nd, 3rd, 4th...) of its own weekday a date is within its month. */
-function getWeekOfMonth(date: Date): number {
-  return Math.floor((date.getUTCDate() - 1) / 7) + 1
-}
-
 function getRecurringOccurrenceStartsInWeek(event: UserEventRecord, currentWeekStart: Date, rangeDays = 7): string[] {
+  const rangeStart = new Date(getWeekEventWindow(currentWeekStart).windowStart)
   return getRecurringEventStartsInRange(
     event,
-    new Date(toUtcDateParts(currentWeekStart)),
-    new Date(toUtcDateParts(addDays(currentWeekStart, rangeDays))),
+    rangeStart,
+    new Date(rangeStart.getTime() + rangeDays * DAY_MS),
     { calendarDayCadence: true },
   )
 }
@@ -1106,9 +1198,9 @@ function normaliseStoredSyncCalendar(source: unknown): SyncCalendar | null {
       : 'app'
 
   let resolvedExternalKind: SyncCalendar['externalKind']
-  if (candidate.externalKind === 'google_oauth' || candidate.externalKind === 'google_public_url') {
+  if (candidate.externalKind === 'google_oauth' || candidate.externalKind === 'google_public_url' || candidate.externalKind === 'discord_events') {
     resolvedExternalKind = candidate.externalKind
-  } else if (candidate.external_kind === 'google_oauth' || candidate.external_kind === 'google_public_url') {
+  } else if (candidate.external_kind === 'google_oauth' || candidate.external_kind === 'google_public_url' || candidate.external_kind === 'discord_events') {
     resolvedExternalKind = candidate.external_kind
   } else {
     resolvedExternalKind = undefined
@@ -1462,6 +1554,30 @@ function extendedMonthGridDays(monthDate: Date): Date[] {
   return eachDayOfInterval({ start: addDays(firstWeekStart, -7), end: addDays(lastWeekEnd, 7) })
 }
 
+type ZoomIconAxis = 'horizontal' | 'vertical'
+type ZoomIconDirection = 'expand' | 'compress'
+
+function DirectionalZoomIcon({ axis, direction }: { axis: ZoomIconAxis; direction: ZoomIconDirection }) {
+  const isHorizontal = axis === 'horizontal'
+  const StartChevron = isHorizontal
+    ? direction === 'expand' ? ChevronLeft : ChevronRight
+    : direction === 'expand' ? ChevronUp : ChevronDown
+  const EndChevron = isHorizontal
+    ? direction === 'expand' ? ChevronRight : ChevronLeft
+    : direction === 'expand' ? ChevronDown : ChevronUp
+
+  return (
+    <span
+      aria-hidden="true"
+      data-axis-zoom-icon={`${axis}-${direction}`}
+      className={`inline-flex items-center ${isHorizontal ? 'flex-row' : 'flex-col'}`}
+    >
+      <StartChevron className="h-3.5 w-3.5 shrink-0" />
+      <EndChevron className="h-3.5 w-3.5 shrink-0" />
+    </span>
+  )
+}
+
 function loadPersistedPreferences(): StoredPreferences | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
@@ -1787,7 +1903,7 @@ function collectPendingRowTextEdits(
 }
 
 function isSafeNoteUrl(value: string): boolean {
-  return isSafeUrl(value)
+  return isSafeUrl(value) || isMailboxMessageLink(value)
 }
 
 function renderInlineMarkdown(text: string): ReactNode[] {
@@ -2105,6 +2221,78 @@ function NotePreview({ text, onToggleTask }: { text: string; onToggleTask?: (lin
   return <div className="space-y-2">{renderMarkdownRange(lines, lineIndices, onToggleTask)}</div>
 }
 
+interface FullViewLabelPickerProps {
+  categories: Category[]
+  categoryIds: string[]
+  onToggle: (categoryId: string, selected: boolean) => void
+  locationControl: ReactNode
+  disabled?: boolean
+  isPhoneLayout?: boolean
+}
+
+function FullViewLabelPicker({
+  categories,
+  categoryIds,
+  onToggle,
+  locationControl,
+  disabled = false,
+  isPhoneLayout = false,
+}: FullViewLabelPickerProps) {
+  const panelId = `${useId()}-full-view-labels`
+  const [expanded, setExpanded] = useState(false)
+
+  return (
+    <>
+      <div className="inline-flex max-w-full flex-wrap items-center gap-1.5">
+        {locationControl}
+        <Disclosure
+          size="compact"
+          title="Labels"
+          icon={<Tag />}
+          trailing={<CountBadge count={categoryIds.length} label={categoryIds.length === 1 ? 'label' : 'labels'} />}
+          expanded={expanded}
+          onToggle={setExpanded}
+          panelId={panelId}
+          className={isPhoneLayout ? '[&_button]:min-h-11' : ''}
+          testId="full-view-labels-disclosure"
+        />
+      </div>
+      {expanded && <div id={panelId} role="region" aria-label="Labels" className="basis-full space-y-2 p-2">
+      {categories.length === 0 ? (
+        <p className="rounded-md border border-dashed border-border px-2.5 py-2 text-[11px] text-muted-foreground">
+          No labels yet. Create one in the Categories section.
+        </p>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {categories.map((category) => {
+            const selected = categoryIds.includes(category.id)
+            return (
+              <ToggleButton
+                key={category.id}
+                size="compact"
+                pressed={selected}
+                disabled={disabled}
+                onPressedChange={(nextSelected) => onToggle(category.id, nextSelected)}
+                className={`${isPhoneLayout ? 'min-h-11' : ''} rounded-full`}
+                style={selected
+                  ? {
+                      backgroundColor: category.color,
+                      borderColor: category.color,
+                      color: category.font_color,
+                    }
+                  : undefined}
+              >
+                {category.label}
+              </ToggleButton>
+            )
+          })}
+        </div>
+      )}
+      </div>}
+    </>
+  )
+}
+
 const MOBILE_TOOLS_REVEAL_CLASSES = 'animate-in fade-in slide-in-from-top-3 zoom-in-95 duration-500 motion-reduce:animate-none'
 // Newly enabled calendar-bar quick buttons pop in and keep the shared primary wash for 2s.
 const QUICK_BUTTONS_REVEAL_CLASSES = 'animate-in fade-in zoom-in-75 duration-500 motion-reduce:animate-none tools-reveal-highlight'
@@ -2128,7 +2316,7 @@ interface NoteEditorModalProps {
   saveLabel?: string
   closeLabel?: string
   readOnly?: boolean
-  beforeTitleContent?: ReactNode
+  beforeTitleContent?: (toolsRevealed: boolean) => ReactNode
   locationField?: ReactNode
   toolbarExtra?: ReactNode
   children?: ReactNode
@@ -2339,9 +2527,9 @@ function NoteEditorModal({
           data-testid="full-editor-body"
           className={`flex min-h-0 flex-1 flex-col px-4 py-4 ${isPhoneLayout ? 'overflow-y-auto overscroll-contain' : ''}`}
         >
-          {(!isPhoneLayout || areMobileToolsRevealed) && beforeTitleContent && (
-            <div className={`shrink-0 ${isPhoneLayout ? MOBILE_TOOLS_REVEAL_CLASSES : ''} ${isPhoneLayout && areMobileToolsHighlighted ? 'tools-reveal-highlight' : ''}`}>
-              {beforeTitleContent}
+          {beforeTitleContent && (
+            <div className={`shrink-0 ${isPhoneLayout && areMobileToolsRevealed ? MOBILE_TOOLS_REVEAL_CLASSES : ''} ${isPhoneLayout && areMobileToolsHighlighted ? 'tools-reveal-highlight' : ''}`}>
+              {beforeTitleContent(!isPhoneLayout || areMobileToolsRevealed)}
             </div>
           )}
 
@@ -2400,241 +2588,13 @@ function NoteEditorModal({
   return createPortal(modalContent, document.body)
 }
 
-interface RecurrenceEndOptionsProps {
-  rule: RecurrenceRule
-  updateRule: (patch: Partial<RecurrenceRule>) => void
-  readOnly?: boolean
-  conditionalSeries?: boolean
-}
-
-function RecurrenceEndOptions({ rule, updateRule, readOnly = false, conditionalSeries = false }: RecurrenceEndOptionsProps) {
-  return (
-    <div>
-      <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Ends</label>
-      <div className="grid grid-cols-2 gap-1.5">
-        {(['never', 'on', 'after', 'whenCompleted'] as RecurrenceEndType[]).map((endType) => (
-          <ToggleButton
-            key={endType}
-            size="compact"
-            disabled={readOnly || (conditionalSeries && endType !== 'whenCompleted')}
-            pressed={(rule.endType || 'never') === endType}
-            onPressedChange={() => updateRule({ endType })}
-          >
-            {endType === 'never' ? 'Never' : endType === 'on' ? 'On date' : endType === 'after' ? 'After #' : 'When marked as completed'}
-          </ToggleButton>
-        ))}
-      </div>
-
-      {(rule.endType || 'never') === 'on' && (
-        <div className="mt-2">
-          <input
-            type="date"
-            aria-label="Recurrence end date"
-            value={rule.endDate || ''}
-            disabled={readOnly}
-            onChange={(event) => updateRule({ endDate: event.target.value })}
-            className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs text-foreground"
-          />
-        </div>
-      )}
-
-      {(rule.endType || 'never') === 'after' && (
-        <div className="mt-2 flex items-center gap-1.5">
-          <span className="text-[11px] text-muted-foreground">After</span>
-          <input
-            type="number"
-            aria-label="Recurrence occurrence count"
-            min={1}
-            max={500}
-            value={rule.endCount || 1}
-            disabled={readOnly}
-            onChange={(event) => updateRule({ endCount: Math.max(1, Number.parseInt(event.target.value, 10) || 1) })}
-            className="w-20 rounded-md border border-border bg-background px-2 py-1.5 text-xs text-foreground"
-          />
-          <span className="text-[11px] text-muted-foreground">occurrences</span>
-        </div>
-      )}
-    </div>
-  )
-}
-
-interface RecurrenceEditorProps {
-  value: RecurrenceRule
-  onChange: (nextRule: RecurrenceRule) => void
-  expanded: boolean
-  onExpandedChange: (nextExpanded: boolean) => void
-  dateSeed: string
-  readOnly?: boolean
-  compact?: boolean
-  conditionalSeries?: boolean
-  headerAction?: ReactNode
-}
-
-function RecurrenceEditor({ value, onChange, expanded, onExpandedChange, dateSeed, readOnly = false, compact = false, conditionalSeries = false, headerAction }: RecurrenceEditorProps) {
-  const updateRule = (patch: Partial<RecurrenceRule>) => onChange({ ...value, ...patch })
-  const seedDate = new Date(dateSeed)
-  const recurrencePanelId = `${useId()}-recurrence-panel`
-
-  return (
-    <div className={`overflow-hidden rounded-lg border border-border ${compact ? 'bg-background' : 'bg-card'}`}>
-      <div className="flex items-center bg-muted/50">
-        {headerAction && <div className="max-w-[60%] shrink-0 py-1 pl-2">{headerAction}</div>}
-        <Disclosure
-          size="compact"
-          className="min-w-0 flex-1"
-          title="Recurrence"
-          icon={headerAction ? undefined : <Repeat2 />}
-          trailing={value.type !== 'none' ? (
-            <span className="truncate rounded-full bg-primary-subtle px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-              {formatRecurrenceSummary(value)}
-            </span>
-          ) : undefined}
-          expanded={expanded}
-          onToggle={(next) => onExpandedChange(next)}
-          panelId={recurrencePanelId}
-        />
-      </div>
-
-      {expanded && (
-        <div id={recurrencePanelId} className="space-y-3 p-3">
-          <div className="grid grid-cols-3 gap-1">
-            {(['none', 'weekly', 'biweekly', 'monthly', 'monthlyWeek', 'custom'] as RecurrenceType[]).map((type) => (
-              <ToggleButton
-                key={type}
-                size="compact"
-                disabled={readOnly || (conditionalSeries && type === 'none')}
-                pressed={value.type === type}
-                onPressedChange={() => {
-                  const nextRule: RecurrenceRule = {
-                    ...value,
-                    type,
-                    ...(type === 'custom'
-                      ? {
-                          interval: value.interval || 1,
-                          unit: value.unit || 'week',
-                          weekDays: value.weekDays || [getRecurrenceWeekdayIndex(seedDate)],
-                          endType: value.endType || 'never',
-                        }
-                      : {}),
-                    ...(type === 'monthlyWeek'
-                      ? {
-                          monthWeeks: value.monthWeeks && value.monthWeeks.length > 0 ? value.monthWeeks : [getWeekOfMonth(seedDate)],
-                          endType: value.endType || 'never',
-                        }
-                      : {}),
-                  }
-                  onChange(nextRule)
-                }}
-              >
-                {type === 'none' ? 'None' : type === 'weekly' ? 'Weekly' : type === 'biweekly' ? 'Bi-wkly' : type === 'monthly' ? 'Monthly' : type === 'monthlyWeek' ? 'Month wk' : 'Custom'}
-              </ToggleButton>
-            ))}
-          </div>
-
-          {value.type === 'monthlyWeek' && (() => {
-            const weekLabels = ['1st', '2nd', '3rd', '4th']
-            const selectedWeekday = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][getRecurrenceWeekdayIndex(seedDate)]
-            return (
-              <div className="space-y-2 border-t border-border pt-2">
-                <p className="text-[11px] text-muted-foreground">
-                  Repeats on the selected occurrence(s) of {selectedWeekday} in the month (e.g. "2nd" = the 2nd {selectedWeekday} of that month).
-                </p>
-                <div className="grid grid-cols-4 gap-1">
-                  {weekLabels.map((label, index) => {
-                    const weekNumber = index + 1
-                    const selected = (value.monthWeeks || []).includes(weekNumber)
-                    return (
-                      <ToggleButton
-                        key={weekNumber}
-                        size="compact"
-                        disabled={readOnly}
-                        title={`${label} ${selectedWeekday} of the month`}
-                        pressed={selected}
-                        onPressedChange={() => {
-                          const current = value.monthWeeks || []
-                          const next = selected ? current.filter((entry) => entry !== weekNumber) : [...current, weekNumber].sort((a, b) => a - b)
-                          updateRule({ monthWeeks: next.length > 0 ? next : [weekNumber] })
-                        }}
-                      >
-                        {label}
-                      </ToggleButton>
-                    )
-                  })}
-                </div>
-              </div>
-            )
-          })()}
-
-
-          {value.type === 'custom' && (
-            <div className="space-y-2 border-t border-border pt-2">
-              <div className="flex items-center gap-1.5">
-                <span className="whitespace-nowrap text-[11px] text-muted-foreground">Every</span>
-                <input
-                  type="number"
-                  aria-label="Recurrence interval"
-                  min={1}
-                  max={99}
-                  value={value.interval || 1}
-                  disabled={readOnly}
-                  onChange={(event) => updateRule({ interval: Math.max(1, Number.parseInt(event.target.value, 10) || 1) })}
-                  className="w-12 rounded-md border border-border bg-background px-1 py-0.5 text-center text-[11px] text-foreground"
-                />
-                <select
-                  aria-label="Recurrence unit"
-                  value={value.unit || 'week'}
-                  disabled={readOnly}
-                  onChange={(event) => updateRule({ unit: event.target.value as RecurrenceUnit })}
-                  className="min-w-0 flex-1 rounded-md border border-border bg-background px-1 py-0.5 text-[11px] text-foreground"
-                >
-                  <option value="day">day</option>
-                  <option value="week">week</option>
-                  <option value="month">month</option>
-                </select>
-              </div>
-
-              {value.unit === 'week' && (
-                <div>
-                  <p className="mb-1 text-[11px] text-muted-foreground">On</p>
-                  <div className="flex gap-0.5">
-                    {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((label, index) => {
-                      const selected = (value.weekDays || []).includes(index)
-                      return (
-                        <ToggleButton
-                          key={`${label}-${index}`}
-                          size="compact"
-                          disabled={readOnly}
-                          title={['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][index]}
-                          pressed={selected}
-                          onPressedChange={() => {
-                            const current = value.weekDays || []
-                            const next = selected ? current.filter((entry) => entry !== index) : [...current, index].sort((a, b) => a - b)
-                            updateRule({ weekDays: next.length > 0 ? next : [index] })
-                          }}
-                        >
-                          {label}
-                        </ToggleButton>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          <RecurrenceEndOptions rule={value} updateRule={updateRule} readOnly={readOnly} conditionalSeries={conditionalSeries} />
-        </div>
-      )}
-    </div>
-  )
-}
-
 export default function TimeManagementPage() {
   const { user } = useAuth()
   return <TimeManagementWorkspace key={user?.id ?? 'anonymous'} />
 }
 
 function TimeManagementWorkspace() {
+  const navigate = useNavigate()
   const { user, isLoading: isAuthLoading, isAuthenticated, isTraveler } = useAuth()
   const { setPageContext } = useAiAssistant()
   const tzState = useTimezones()
@@ -2812,6 +2772,7 @@ function TimeManagementWorkspace() {
     return () => window.clearTimeout(timeoutId)
   }, [itemSelectionFeedback])
   const [showItemRecurrencePanel, setShowItemRecurrencePanel] = useState(false)
+  const fullViewTimeAdjusterPanelId = `${useId()}-full-view-time-adjuster`
   const [movingItemId, setMovingItemId] = useState<string | null>(null)
   const touchMoveInFlightRef = useRef(false)
   // Snapshot of the item captured when a move (cut) starts. The week-scoped
@@ -2829,6 +2790,7 @@ function TimeManagementWorkspace() {
   // authoritatively in the background. Later refreshes are unaffected.
   const hadFreshCachedEventsAtMountRef = useRef(isSessionCacheFresh(eventsCacheKey, EVENTS_SESSION_CACHE_TTL_MS))
   const [isSourcesLoading, setIsSourcesLoading] = useState(false)
+  const [isSourceDataReady, setIsSourceDataReady] = useState(false)
   const [isEventsLoading, setIsEventsLoading] = useState(false)
   const [isExternalSyncing, setIsExternalSyncing] = useState(false)
   const [eventsError, setEventsError] = useState<string | null>(null)
@@ -2843,6 +2805,7 @@ function TimeManagementWorkspace() {
   const [activeModeId, setActiveModeId] = useState<string | null>(null)
   const [modes, setModes] = useState<TimeManagementMode[]>([])
   const [isModesLoading, setIsModesLoading] = useState(false)
+  const [isModeDataReady, setIsModeDataReady] = useState(false)
   const [isModeSettingsOpen, setIsModeSettingsOpen] = useState(false)
   const [modeNameDraft, setModeNameDraft] = useState('')
   const [isCreatingMode, setIsCreatingMode] = useState(false)
@@ -3347,6 +3310,7 @@ function TimeManagementWorkspace() {
     eventWindowReadsRef.current.clear()
     eventReadVersionsRef.current.clear()
     eventWindowObservationsRef.current.clear()
+    deletedEventIdsRef.current.clear()
   }, [user?.id])
   const selectedEventIdRef = useRef<string | null>(null)
   const isAutoSavingRef = useRef(false)
@@ -3388,6 +3352,7 @@ function TimeManagementWorkspace() {
 
   const beginEventDeletion = useCallback((eventId: string) => {
     deletedEventIdsRef.current.set(eventId, Number.POSITIVE_INFINITY)
+    eventsRef.current = eventsRef.current.filter((event) => event.id !== eventId)
   }, [])
 
   const endEventDeletion = useCallback((eventId: string) => {
@@ -3741,6 +3706,7 @@ function TimeManagementWorkspace() {
     selectionDraft,
   ])
   const selectionAnchorDayColumnRef = useRef<HTMLDivElement | null>(null)
+  const selectionDragAnchorRef = useRef<SelectionDraft | null>(null)
   const editorSectionRef = useRef<HTMLElement | null>(null)
   const calendarScrollContainerRef = useRef<HTMLDivElement>(null)
   const hasAutoScrolledToWeekItemRef = useRef(false)
@@ -3865,6 +3831,7 @@ function TimeManagementWorkspace() {
   })
 
   const [miniCalMonth, setMiniCalMonth] = useState(() => startOfMonth(new Date()))
+  const [isMonthPickerOpen, setIsMonthPickerOpen] = useState(false)
 
   const [draft, setDraft] = useState<ItemDraft>({
     title: '',
@@ -3937,8 +3904,10 @@ function TimeManagementWorkspace() {
     }
 
     setIsSourcesLoading(true)
+    setIsSourceDataReady(false)
     if (!isAuthenticated || isTraveler) {
       setSyncCalendars((prev) => prev.filter((source) => source.sourceType === 'app'))
+      setIsSourceDataReady(true)
       setIsSourcesLoading(false)
       return
     }
@@ -3946,6 +3915,7 @@ function TimeManagementWorkspace() {
     try {
       const res = await dedupedGet<{ sources: ConnectedCalendarSource[] }>('/api/calendar-sources')
       const sources = Array.isArray(res.data?.sources) ? res.data.sources : []
+      setIsSourceDataReady(Array.isArray(res.data?.sources))
 
       setSyncCalendars((prev) => {
         const enabledById = new Map(prev.map((source) => [source.id, source.enabled]))
@@ -3959,7 +3929,7 @@ function TimeManagementWorkspace() {
             enabled: enabledById.has(source.id) ? Boolean(enabledById.get(source.id)) : true,
             sourceType: 'external',
             externalKind: source.source_type,
-            secondaryLabel: source.source_type === 'google_oauth' ? source.google_email || 'Google Calendar' : 'Public URL',
+            secondaryLabel: source.source_type === 'google_oauth' ? source.google_email || 'Google Calendar' : source.source_type === 'discord_events' ? 'Discord server' : 'Public URL',
           }))
 
         return [...appSources, ...externalSources]
@@ -3978,6 +3948,7 @@ function TimeManagementWorkspace() {
   useEffect(() => {
     if (!isAuthenticated) {
       setActiveModeId(null)
+      setIsModeDataReady(false)
       hasHydratedModeStateRef.current = false
       return
     }
@@ -3986,11 +3957,13 @@ function TimeManagementWorkspace() {
     hasHydratedModeStateRef.current = false
 
     setIsModesLoading(true)
+    setIsModeDataReady(false)
     dedupedGet<{ activeModeId?: string; active_mode_id?: string; modes?: TimeManagementMode[] }>('/api/time-management/modes')
       .then((res) => {
         if (cancelled) return
 
         const modes = Array.isArray(res.data?.modes) ? res.data.modes : []
+        setIsModeDataReady(Array.isArray(res.data?.modes))
         setModes(modes)
         if (modes.length === 0) {
           setActiveModeId(null)
@@ -4259,15 +4232,9 @@ function TimeManagementWorkspace() {
             (observation.authoritative || event.source_type !== 'manual')
             && isEventInWindow(event, observation.window))
         )) return false
-        const deletedAt = deletedEventIdsRef.current.get(event.id)
-        if (deletedAt === undefined) return true
-        if (deletedAt === Number.POSITIVE_INFINITY || deletedAt >= fetchStartedAt - MUTATION_COMPLETION_GRACE_MS) {
-          return false
-        }
-        if (deletedAt < fetchStartedAt - MUTATION_COMPLETION_RETENTION_MS) {
-          deletedEventIdsRef.current.delete(event.id)
-        }
-        return true
+        // A deleted ID cannot become a new item. Keep its tombstone across all
+        // week reads until rollback or account/page teardown, not a time grace.
+        return !deletedEventIdsRef.current.has(event.id)
       })
       const selectedEventId = selectedEventIdRef.current
       const preserveEventIds = new Set<string>()
@@ -4757,10 +4724,10 @@ function TimeManagementWorkspace() {
   const enabledExternalSources = useMemo(
     () =>
       syncCalendars.filter(
-        (source): source is SyncCalendar & { sourceType: 'external'; externalKind: 'google_oauth' | 'google_public_url' } =>
+        (source): source is SyncCalendar & { sourceType: 'external'; externalKind: 'google_oauth' | 'google_public_url' | 'discord_events' } =>
           source.enabled &&
           source.sourceType === 'external' &&
-          (source.externalKind === 'google_oauth' || source.externalKind === 'google_public_url')
+          (source.externalKind === 'google_oauth' || source.externalKind === 'google_public_url' || source.externalKind === 'discord_events')
       ),
     [syncCalendars]
   )
@@ -4887,7 +4854,10 @@ function TimeManagementWorkspace() {
         })
 
         if (shouldShowLoading) {
-          setExternalSyncStatus(`Synced current week: +${inserted} / ~${updated} / -${deleted}`)
+          const errors = (summary.results || []).filter(result => result.error)
+          setExternalSyncStatus(errors.length
+            ? `Some calendars could not sync: ${errors.map(result => result.error).join('; ')}`
+            : `Synced current week: +${inserted} / ~${updated} / -${deleted}`)
         }
 
         return fetchedEvents
@@ -7023,7 +6993,9 @@ function TimeManagementWorkspace() {
       isNewItemDraft && !selectedItemId && !movingItemId &&
       Boolean(quickTemplateAwaitingTime !== null || draft.title.trim() || draft.notes.trim() || draft.location?.trim() || draft.categoryIds.length || draft.recurrenceRule.type !== 'none' || showItemRecurrencePanel)
 
-    setSelectionDraft({ dayIndex, startMinute: snapped, endMinute: snapped + movingDuration })
+    const selection = { dayIndex, startMinute: snapped, endMinute: snapped + movingDuration }
+    selectionDragAnchorRef.current = selection
+    setSelectionDraft(selection)
     isSelectingRef.current = true
     setIsSelecting(true)
     setIsSelectionAdjusterExpanded(false)
@@ -7065,13 +7037,22 @@ function TimeManagementWorkspace() {
     }, 340)
   }
 
-  const updateSelection = (dayIndex: number, minute: number) => {
-    if (isResizing) return
-    if (!isSelecting || !selectionDraft || selectionDraft.dayIndex !== dayIndex) return
-    const snapped = Math.floor(minute / slotMinutes) * slotMinutes
-    const minMinute = Math.min(selectionDraft.startMinute, snapped)
-    const maxMinute = Math.max(selectionDraft.startMinute, snapped) + slotMinutes
-    setSelectionDraft({ dayIndex, startMinute: minMinute, endMinute: maxMinute })
+  const updateSelection = (minute: number, clientX: number) => {
+    const anchor = selectionDragAnchorRef.current
+    if (isResizing || !isSelectingRef.current || !anchor) return
+    const columns = visibleDayIndexes.flatMap((dayIndex) => {
+      const column = dayColumnRefs.current[dayIndex]
+      if (!column) return []
+      const { left, right } = column.getBoundingClientRect()
+      return [{ dayIndex, left, right }]
+    })
+    const dayIndex = getDragSelectionDay(anchor.dayIndex, clientX, columns)
+    const range = getDraggedTimeRange(anchor, dayIndex, minute, slotMinutes)
+    setSelectionDraft((previous) => (
+      previous?.dayIndex === range.dayIndex && previous.startMinute === range.startMinute && previous.endMinute === range.endMinute
+        ? previous
+        : range
+    ))
   }
 
   const minuteFromPointer = (event: MouseEvent<HTMLDivElement>): number => {
@@ -8117,37 +8098,39 @@ function TimeManagementWorkspace() {
   }, [items])
 
   const handleSelectOverlappingItems = useCallback(() => {
-    if (!selectionDraft) return
+    if (!selectionDraft) return false
     const ids = [...new Set(selectionDaySegments.flatMap((segment) =>
       getOverlappingInteractionIds(segment.dayIndex, segment.startMinute, segment.endMinute)
     ))]
     if (ids.length === 0) {
       showClipboardStatus('No time items overlap this selection.')
-      return
+      return false
     }
     setSelectedItemId(null)
     setMultiSelectedItemIds(new Set(ids))
     setSelectionDraft(null)
     setIsSelecting(false)
     showClipboardStatus(`Selected ${ids.length} overlapping item${ids.length === 1 ? '' : 's'}. Ctrl+click an item to adjust.`)
+    return true
   }, [getOverlappingInteractionIds, selectionDaySegments, selectionDraft, showClipboardStatus])
 
   // Same overlap lookup as handleSelectOverlappingItems, but merges into the
   // existing multi-select set instead of replacing it.
   const handleAddOverlappingItemsToMultiSelect = useCallback(() => {
-    if (!selectionDraft) return
+    if (!selectionDraft) return false
     const ids = [...new Set(selectionDaySegments.flatMap((segment) =>
       getOverlappingInteractionIds(segment.dayIndex, segment.startMinute, segment.endMinute)
     ))]
     if (ids.length === 0) {
       showClipboardStatus('No time items overlap this selection.')
-      return
+      return false
     }
     setSelectedItemId(null)
     setMultiSelectedItemIds((prev) => new Set([...prev, ...ids]))
     setSelectionDraft(null)
     setIsSelecting(false)
     showClipboardStatus(`Added ${ids.length} overlapping item${ids.length === 1 ? '' : 's'} to multi-select.`)
+    return true
   }, [getOverlappingInteractionIds, selectionDaySegments, selectionDraft, showClipboardStatus])
 
   const getMultiSelectTargets = useCallback((): TimeItem[] => {
@@ -8738,11 +8721,31 @@ function TimeManagementWorkspace() {
 
   useEffect(() => {
     if (hasPendingUnsavedChanges) return
-    if (pendingUnsavedAction?.type === 'create-new-item' && hasUnsavedNewItemDraft) return
+    if ((pendingUnsavedAction?.type === 'create-new-item' || pendingUnsavedAction?.type === 'leave-page') && hasUnsavedNewItemDraft) return
     setPendingUnsavedAction(null)
     setPendingUnsavedAnchor(null)
     setIsPendingUnsavedActionSaving(false)
   }, [hasPendingUnsavedChanges, hasUnsavedNewItemDraft, pendingUnsavedAction])
+
+  // In-app navigation unmounts the page and cancels the pending autosave timer,
+  // so ask before leaving with unsaved edits instead of silently dropping them.
+  const shouldGuardNavigation = Boolean(
+    (selectedEvent && !isSelectedReadOnly && (isSelectedItemDirty || autoSaveError)) || hasUnsavedNewItemDraft
+  )
+  useNavigationGuard(shouldGuardNavigation, (proceed) => {
+    setPendingUnsavedAnchor(null)
+    setIsPendingUnsavedActionSaving(false)
+    setPendingUnsavedAction({ type: 'leave-page', proceed })
+  })
+
+  const leavePageWithoutSaving = useCallback(() => {
+    if (pendingUnsavedAction?.type !== 'leave-page') return
+    const { proceed } = pendingUnsavedAction
+    setPendingUnsavedAction(null)
+    setPendingUnsavedAnchor(null)
+    setIsPendingUnsavedActionSaving(false)
+    proceed()
+  }, [pendingUnsavedAction])
 
   const applySelectedItem = useCallback((itemId: string): boolean => {
     setSelectedItemId(itemId)
@@ -8811,7 +8814,7 @@ function TimeManagementWorkspace() {
 
     setIsPendingUnsavedActionSaving(true)
     setIsAutoSaving(true)
-    const saved = pendingUnsavedAction.type === 'create-new-item' && !selectedEvent
+    const saved = (pendingUnsavedAction.type === 'create-new-item' || pendingUnsavedAction.type === 'leave-page') && !selectedEvent
       ? await handleSaveSelection()
       : await persistSelectedItem(draft)
     setIsAutoSaving(false)
@@ -8832,6 +8835,11 @@ function TimeManagementWorkspace() {
 
     if (actionToApply.type === 'create-new-item') {
       createNewItemAtSlot(actionToApply)
+      return
+    }
+
+    if (actionToApply.type === 'leave-page') {
+      actionToApply.proceed()
       return
     }
 
@@ -9004,16 +9012,8 @@ function TimeManagementWorkspace() {
     onStart: (dayIndex, minute, point) => {
       return startSelectionWithUnsavedGuard(dayIndex, minute, { x: point.clientX, y: point.clientY })
     },
-    onMove: (dayIndex, anchorMinute, minute) => {
-      if (!isSelectingRef.current) return
-      const anchor = snapMinute(anchorMinute, slotMinutes)
-      const endpoint = Math.floor(minute / slotMinutes) * slotMinutes
-      const startMinute = Math.min(anchor, endpoint)
-      const endMinute = Math.max(anchor, endpoint) + slotMinutes
-      setSelectionDraft((previous) => {
-        if (previous?.dayIndex === dayIndex && previous.startMinute === startMinute && previous.endMinute === endMinute) return previous
-        return { dayIndex, startMinute, endMinute }
-      })
+    onMove: (minute, clientX) => {
+      updateSelection(minute, clientX)
     },
     onFinish: () => {
       isSelectingRef.current = false
@@ -10916,6 +10916,8 @@ function TimeManagementWorkspace() {
     updateTimeBackground,
   ])
 
+  const pendingAiTimeItemRef = useRef<PendingAiTimeItemProposal | null>(null)
+
   const handleTimeManagementAiSubmit = useCallback(async (
     message: string,
     history?: Array<{ role: 'user' | 'assistant'; content: string }>,
@@ -10923,6 +10925,212 @@ function TimeManagementWorkspace() {
   ) => {
     const preferredModel = user?.themePreferences?.aiSettings?.preferredModel || 'openai'
     const timeManagementAiAccess = normalizeTimeManagementAiAccess(user?.themePreferences?.aiSettings?.timeManagementAiAccess)
+
+    // Approve/cancel replies to a pending AI time item proposal are handled
+    // locally -- creation only ever happens after this explicit confirmation.
+    const pendingProposal = pendingAiTimeItemRef.current
+    if (pendingProposal) {
+      if (isAiTimeItemApprovalMessage(message)) {
+        if (!timeManagementAiAccess.createTimeItems) {
+          pendingAiTimeItemRef.current = null
+          return {
+            message: 'No time item was created because AI access to create time items is off. Enable it and prepare a new proposal.',
+            action: 'none',
+            ctas: [{ label: 'Go to AI config', to: `${TIME_MANAGEMENT_AI_CONFIG_PATH}&suggestAccess=createTimeItems` }],
+            quotaConsumed: false,
+          }
+        }
+        try {
+          const { data } = await apiClient.post<{ event: UserEventRecord }>('/api/user-events', {
+            title: pendingProposal.title,
+            description: pendingProposal.description,
+            meeting_link: pendingProposal.meetingLink,
+            start_time: pendingProposal.startIso,
+            end_time: pendingProposal.endIso,
+            category_ids: pendingProposal.categoryIds,
+            source_id: activeModeId || undefined,
+            ...(pendingProposal.recurrence === 'weekly' ? { recurrence_rule: { type: 'weekly' } } : {}),
+            ...(pendingProposal.recurrence === 'daily' ? { recurrence_rule: {
+              type: 'custom', unit: 'day', interval: 1,
+              ...(pendingProposal.recurrenceEndDate ? { endType: 'on', endDate: pendingProposal.recurrenceEndDate } : {}),
+            } } : {}),
+          })
+          const created = data?.event
+          if (!created) throw new Error('Create time item returned no event')
+          pendingAiTimeItemRef.current = null
+          const normalised: UserEventRecord = { ...created, source_id: created.source_id || MAIN_SOURCE_ID }
+          setEvents((prev) => (prev.some((entry) => entry.id === normalised.id) ? prev : [...prev, normalised]))
+          setSelectedItemId(normalised.id)
+          return {
+            message: `Created time item "${pendingProposal.title}". It is selected on the calendar grid, where you can edit or move it.`,
+            action: 'configure_time_management',
+            quotaConsumed: false,
+          }
+        } catch (err) {
+          console.error('Failed to create approved time item:', err)
+          return {
+            message: 'The save failed, so nothing was created. You can try Approve again, or add the item manually on the calendar grid.',
+            action: 'none',
+            ctas: [
+              { label: 'Approve and create', sendPrompt: AI_TIME_ITEM_APPROVE_PROMPT },
+              { label: 'Cancel', sendPrompt: AI_TIME_ITEM_CANCEL_PROMPT },
+            ],
+            quotaConsumed: false,
+          }
+        }
+      }
+      if (isAiTimeItemCancelMessage(message)) {
+        pendingAiTimeItemRef.current = null
+        return {
+          message: 'Discarded the proposed time item. Nothing was created.',
+          action: 'none',
+          quotaConsumed: false,
+        }
+      }
+      // Any other message abandons the proposal so a stale "approve" cannot fire later.
+      pendingAiTimeItemRef.current = null
+    }
+
+    if (isCoordinationCalendarCreationRequest(message)) {
+      return {
+        message: 'This is a shared Coordination Calendar, not a Time Management time item. Approve to open the Calendar Assistant and prepare your request. An open Time Management edit may be saved before leaving. You will review the calendar draft and create it yourself.',
+        action: 'none',
+        ctas: [
+          { label: 'Approve and prepare calendar', to: '/calendar', prefillPrompt: message, autoSubmitCalendarHandoff: true },
+          { label: 'Cancel', dismissProposal: true },
+        ],
+        quotaConsumed: false,
+      }
+    }
+
+    if (isTimeItemEditRequest(message) && !isTimeItemCreateRequest(message)) {
+      return {
+        message: [
+          'No changes made; the AI assistant cannot edit, move, or delete existing calendar time items.',
+          '',
+          'To change it manually: select the item on the calendar grid, then use the editor that opens in the left panel.',
+        ].join('\n'),
+        action: 'none',
+        quotaConsumed: false,
+      }
+    }
+
+    const dailyCreationDetails = getDailyCreationDetails(message, history)
+    if ((isTimeItemCreateRequest(message) || dailyCreationDetails) && !timeManagementAiAccess.createTimeItems) {
+      const configPath = `${TIME_MANAGEMENT_AI_CONFIG_PATH}&suggestAccess=createTimeItems`
+      return {
+        message: [
+          'No changes made; Time Management AI access is off for creating time items.',
+          '',
+          'Suggested access for this request: Create time items (with approval).',
+          '',
+          'Once enabled, I will prepare the time item from your request and ask for your approval before anything is saved.',
+          '',
+          'Use Go to AI config to open that section. I will save any open Time Management edit before leaving this page. Once you enable access there, I will let you know you can come back and retry.',
+        ].join('\n'),
+        action: 'none',
+        ctas: [
+          { label: 'Go to AI config', to: configPath, retryPrompt: message },
+        ],
+        quotaConsumed: false,
+      }
+    }
+
+    const dailyMissing = dailyCreationDetails ? missingDailyCreationDetails(dailyCreationDetails) : []
+    let dailyDefaults: { startDate?: string; endDate?: string; durationMinutes?: number } | undefined
+    if (dailyCreationDetails && /\b(?:(?:until|through)\s+(?:\d{4}-\d{2}-\d{2}|today|tomorrow|next\s+week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|may|june|july|august|september|october|november|december)|ends?\s+(?:on|after)|end\s+date|for\s+\d+\s+(?:days?|weeks?|months?|times?|occurrences?))\b/i.test(dailyCreationDetails)) {
+      return {
+        message: 'Explicit recurrence ends are not supported in AI proposals yet. Create the item with its recurrence end in the time item editor instead. Nothing has been created.',
+        action: 'none',
+        quotaConsumed: false,
+      }
+    }
+    if (dailyCreationDetails) {
+      dailyDefaults = {}
+      if (dailyMissing.includes('start date') || !/\b(forever|indefinitely|never\s+ends?)\b/i.test(dailyCreationDetails)) {
+        const firstDay = visibleDays[0]
+        const lastDay = visibleDays[visibleDays.length - 1]
+        if (!firstDay || !lastDay) {
+          return { message: 'The displayed date range is unavailable. Please choose a range and retry. Nothing has been created.', action: 'none', quotaConsumed: false }
+        }
+        const firstDate = buildEventTimestamp(firstDay, 0).slice(0, 10)
+        const lastDate = buildEventTimestamp(lastDay, 0).slice(0, 10)
+        const today = new Date().toISOString().slice(0, 10)
+        if (dailyMissing.includes('start date') && lastDate < today) {
+          return { message: 'The displayed date range is entirely in the past. Please choose a current or future range, or specify a start date. Nothing has been created.', action: 'none', quotaConsumed: false }
+        }
+        if (dailyMissing.includes('start date')) dailyDefaults.startDate = firstDate > today ? firstDate : today
+        if (!/\b(forever|indefinitely|never\s+ends?)\b/i.test(dailyCreationDetails)) dailyDefaults.endDate = lastDate
+      }
+      if (dailyMissing.includes('duration or end time')) dailyDefaults.durationMinutes = 60
+    }
+
+    const summaryRequest = getScheduleSummaryRequest(message, history)
+    if (summaryRequest) {
+      if (!timeManagementAiAccess.timeItems || !timeManagementAiAccess.categories) {
+        return {
+          message: 'No summary calculated; enable Calendar time items and Categories in Settings -> AI -> Time Management AI Access, then retry.',
+          action: 'none',
+          ctas: [{ label: 'Go to AI config', to: `${TIME_MANAGEMENT_AI_CONFIG_PATH}&suggestAccess=timeItems,categories`, retryPrompt: message }],
+          quotaConsumed: false,
+        }
+      }
+      if (isModesLoading || isSourcesLoading || !isModeDataReady || !isSourceDataReady) {
+        return {
+          message: 'No summary calculated; the calendar mode or source filters are not ready. Wait for them to load or refresh the page, then retry.',
+          action: 'none',
+          quotaConsumed: false,
+        }
+      }
+      if (summaryRequest.unsupportedBreakdown) {
+        return { message: 'No summary calculated; category and daily breakdowns are supported. Please choose one or specify another date range.', action: 'none', quotaConsumed: false }
+      }
+      const firstDay = visibleDays[0]
+      const lastDay = visibleDays[visibleDays.length - 1]
+      if (!firstDay || !lastDay) {
+        return { message: 'No summary calculated; the displayed date range is unavailable. Please retry.', action: 'none', quotaConsumed: false }
+      }
+      const now = new Date()
+      const range = getScheduleSummaryRange(summaryRequest, {
+        start: new Date(buildEventTimestamp(firstDay, 0)),
+        end: new Date(Date.parse(buildEventTimestamp(lastDay, 0)) + DAY_MS),
+      }, now)
+      if (!range) {
+        return {
+          message: 'No summary calculated; please specify a supported UTC range, such as 2026-09-01 to 2026-09-30, or use the displayed range.',
+          action: 'none',
+          quotaConsumed: false,
+        }
+      }
+      try {
+        const categoryResponse = await apiClient.get<{ categories: Array<{ id: string; label: string }> }>('/api/time-management/categories')
+        const categoryList = categoryResponse.data?.categories
+        if (!Array.isArray(categoryList) || categoryList.some(category => typeof category?.id !== 'string' || typeof category.label !== 'string')) {
+          throw new Error('The category list was incomplete.')
+        }
+        const result = await calculateScheduleSummary({
+          range,
+          now,
+          categories: categoryList,
+          byDay: summaryRequest.byDay,
+          includeEvent: event => {
+            const isMain = event.source_type === 'manual' && Boolean(activeModeId)
+              && (event.source_id === activeModeId || event.source_id === MAIN_SOURCE_ID)
+            const sourceId = isMain ? MAIN_SOURCE_ID : (event.source_id || MAIN_SOURCE_ID)
+            return activeSourceIds.size === 0 || activeSourceIds.has(sourceId)
+          },
+          fetchWindow: async window => {
+            const response = await apiClient.get<DurationWindowResponse>('/api/user-events', { params: window })
+            return response.data
+          },
+        })
+        return { message: result, action: 'none', quotaConsumed: false }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'The requested time items could not be read.'
+        console.error('Failed to summarize scheduled time:', reason)
+        return { message: `No summary calculated: ${reason} Please retry.`, action: 'none', quotaConsumed: false }
+      }
+    }
 
     if (isTimeItemSearchRequest(message) && !timeManagementAiAccess.timeItems) {
       const suggestedAccessLabels = ['Calendar time items']
@@ -10942,6 +11150,41 @@ function TimeManagementWorkspace() {
           { label: 'Go to AI config', to: configPath, retryPrompt: message },
         ],
         quotaConsumed: false,
+      }
+    }
+
+    const durationRequest = getDurationRequest(message, history)
+    if (durationRequest) {
+      if (!timeManagementAiAccess.timeItems) {
+        return {
+          message: 'No total calculated; Time Management AI access is off for calendar time items. Enable Calendar time items in Settings -> AI -> Time Management AI Access, then retry.',
+          action: 'none',
+          ctas: [{ label: 'Go to AI config', to: `${TIME_MANAGEMENT_AI_CONFIG_PATH}&suggestAccess=timeItems`, retryPrompt: message }],
+          quotaConsumed: false,
+        }
+      }
+      const range = hasUnsupportedDurationTimezone(durationRequest.text) ? null : getDurationRange(durationRequest, new Date())
+      if (!range) {
+        return {
+          message: 'To calculate scheduled time, please give the exact time-item title and a UTC date range, for example 2026-09-01 to 2026-09-30 or September 2026. No total has been calculated.',
+          action: 'none',
+          quotaConsumed: false,
+        }
+      }
+      try {
+        const result = await calculateScheduledDuration(durationRequest, range, async (window) => {
+          const response = await apiClient.get<DurationWindowResponse>('/api/user-events', { params: window })
+          return response.data
+        })
+        return { message: result, action: 'none', quotaConsumed: false }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'The requested time items could not be read.'
+        console.error('Failed to calculate scheduled time:', reason)
+        return {
+          message: `No total calculated: ${reason} Please retry or choose a smaller date range.`,
+          action: 'none',
+          quotaConsumed: false,
+        }
       }
     }
 
@@ -10997,26 +11240,6 @@ function TimeManagementWorkspace() {
       const lines = itemsWithLinks.map(({ item, links }) => `- ${item.title} (${item.date}): ${links.join(', ')}`)
       return {
         message: `Found links in ${itemsWithLinks.length} time item${itemsWithLinks.length === 1 ? '' : 's'}:\n\n${lines.join('\n')}`,
-        action: 'none',
-        quotaConsumed: false,
-      }
-    }
-
-    if (isTimeItemDurationRequest(message) && accessibleTimeItems) {
-      const durationResult = findTimeItemDurationByTitle(message, accessibleTimeItems)
-      if (!durationResult) {
-        return {
-          message: 'I could not find a visible time item whose title matches that request. Try using the title exactly as it appears in Time Management.',
-          action: 'none',
-          quotaConsumed: false,
-        }
-      }
-
-      const roundedMinutes = Math.round(durationResult.totalMinutes * 100) / 100
-      const hours = Math.round((roundedMinutes / 60) * 100) / 100
-      const occurrenceLabel = durationResult.occurrenceCount === 1 ? 'occurrence' : 'occurrences'
-      return {
-        message: `I found ${durationResult.occurrenceCount} ${occurrenceLabel} titled "${durationResult.title}" in the visible Time Management items, totaling ${hours} hours (${roundedMinutes} minutes).`,
         action: 'none',
         quotaConsumed: false,
       }
@@ -11086,6 +11309,7 @@ function TimeManagementWorkspace() {
           }
         : null,
       aiAccess: timeManagementAiAccess,
+      dailyCreationDefaults: dailyDefaults,
       accessibleTimeItems,
     }
 
@@ -11116,6 +11340,133 @@ function TimeManagementWorkspace() {
       return action
     })
 
+    // create_time_item is never executed directly: validate it, park it as a
+    // pending proposal, and ask the user for approval first.
+    const createItemAction = safeActions.find((action) => action.type === 'create_time_item')
+    if (createItemAction) {
+      const proposalIssues: string[] = []
+      if (!timeManagementAiAccess.createTimeItems) {
+        proposalIssues.push('create_time_item was returned but currentState.aiAccess.createTimeItems is false. Return actions: [] and direct the user to Settings -> AI -> Time Management AI Access instead.')
+      }
+      const title = typeof createItemAction.title === 'string' ? createItemAction.title.trim() : ''
+      if (!title) {
+        proposalIssues.push('create_time_item: title is required.')
+      }
+      const timezoneIana = resolveActionTimezone(createItemAction.timezone || tzState.primary)
+      const offsetMinutes = findTimezone(timezoneIana)?.offsetMinutes ?? 0
+      const proposalDate = dailyDefaults?.startDate || createItemAction.date || ''
+      const startIso = zonedDateTimeToUtcIso(proposalDate, createItemAction.startTime || '', offsetMinutes)
+      const defaultEnd = startIso && dailyDefaults?.durationMinutes
+        ? new Date(Date.parse(startIso) + dailyDefaults.durationMinutes * 60_000).toISOString()
+        : null
+      if (defaultEnd && defaultEnd.slice(0, 10) !== startIso?.slice(0, 10)) {
+        return {
+          message: 'The default one-hour duration would cross midnight. Please provide an end time on the same UTC date. Nothing has been created.',
+          action: 'none',
+          quotaConsumed: false,
+        }
+      }
+      const endIso = defaultEnd || zonedDateTimeToUtcIso(proposalDate, createItemAction.endTime || '', offsetMinutes)
+      if (!startIso || !endIso) {
+        proposalIssues.push(`create_time_item: date "${createItemAction.date ?? ''}" must be YYYY-MM-DD and startTime/endTime ("${createItemAction.startTime ?? ''}" / "${createItemAction.endTime ?? ''}") must be HH:MM (24h).`)
+      } else if (endIso <= startIso) {
+        proposalIssues.push('create_time_item: endTime must be after startTime on the same date.')
+      }
+      let categoryIds: string[] = []
+      let categoryLabel: string | null = null
+      if (typeof createItemAction.categoryLabel === 'string' && createItemAction.categoryLabel.trim()) {
+        const needle = createItemAction.categoryLabel.trim().toLowerCase()
+        const matchedCategory = categories.find((cat) => cat.label.toLowerCase() === needle)
+        if (matchedCategory) {
+          categoryIds = [matchedCategory.id]
+          categoryLabel = matchedCategory.label
+        } else {
+          proposalIssues.push(`create_time_item: no category matches "${createItemAction.categoryLabel}". Available categories: ${categories.map((cat) => `"${cat.label}"`).join(', ') || 'none'}. Omit categoryLabel or use an exact label.`)
+        }
+      }
+
+      const rawMeetingLink = typeof createItemAction.meetingLink === 'string' ? createItemAction.meetingLink.trim() : ''
+      let meetingLink: string | null = null
+      if (rawMeetingLink) {
+        if (/^https?:\/\/\S+$/i.test(rawMeetingLink)) {
+          meetingLink = rawMeetingLink
+        } else {
+          proposalIssues.push(`create_time_item: meetingLink "${rawMeetingLink}" must be a single http(s) URL. Omit it if the request has no meeting link.`)
+        }
+      }
+      const rawRecurrence = typeof createItemAction.recurrence === 'string' ? createItemAction.recurrence.trim().toLowerCase() : 'none'
+      const recurrence: 'none' | 'weekly' | 'daily' = rawRecurrence === 'weekly' || rawRecurrence === 'daily' ? rawRecurrence : 'none'
+      if (rawRecurrence && rawRecurrence !== 'none' && rawRecurrence !== 'weekly' && rawRecurrence !== 'daily') {
+        proposalIssues.push(`create_time_item: recurrence "${createItemAction.recurrence}" is not supported. Use "none", "weekly", or "daily".`)
+      }
+      if (requestsDailyTimeItem(message, history) && recurrence !== 'daily') {
+        proposalIssues.push('The user requested a daily repeat; do not propose a non-daily time item.')
+      }
+      if (recurrence === 'daily' && dailyDefaults?.endDate && proposalDate > dailyDefaults.endDate) {
+        return {
+          message: 'The requested start date is after the last displayed date. Choose a view that includes it, or request an indefinite recurrence. Nothing has been created.',
+          action: 'none',
+          quotaConsumed: false,
+        }
+      }
+      const requestedActionTimezone = createItemAction.timezone?.trim() || tzState.primary
+      if (recurrence === 'daily' && (requestedActionTimezone.toUpperCase() !== 'UTC' || inferRequestedTimezoneForAiResponse(message))) {
+        return {
+          message: 'Daily recurrence currently uses fixed UTC times. Please provide the start and end times in UTC before preparing a proposal.',
+          action: 'none',
+          quotaConsumed: false,
+        }
+      }
+
+      if (proposalIssues.length > 0 || !startIso || !endIso) {
+        return {
+          message: 'I could not prepare that time item for approval yet.',
+          action: 'none',
+          remaining: data.remaining,
+          limit: data.limit,
+          systemPrompt: data.systemPrompt,
+          evaluation: buildAiEvaluation(proposalIssues, []),
+          retryToken: data.retryToken,
+        }
+      }
+
+      const description = typeof createItemAction.description === 'string' && createItemAction.description.trim()
+        ? createItemAction.description.trim()
+        : null
+      const recurrenceEndDate = recurrence === 'daily' ? dailyDefaults?.endDate : undefined
+      pendingAiTimeItemRef.current = { title, description, startIso, endIso, categoryIds, meetingLink, recurrence, recurrenceEndDate }
+
+      const weekday = new Date(`${proposalDate}T00:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })
+      const proposalLines = [
+        'Approval needed -- nothing is saved yet. I prepared this time item:',
+        '',
+        `- Title: "${title}"`,
+        `- Date: ${proposalDate} (${weekday})${dailyDefaults?.startDate ? ' (default: first current or future displayed date)' : ''}`,
+        `- Time: ${createItemAction.startTime} - ${defaultEnd ? defaultEnd.slice(11, 16) : createItemAction.endTime} (${timezoneIana})${defaultEnd ? ' (default: 1 hour)' : ''}`,
+      ]
+      if (recurrence === 'weekly') proposalLines.push(`- Repeats: Weekly on ${weekday}`)
+      if (recurrence === 'daily') proposalLines.push(recurrenceEndDate
+        ? `- Repeats: Daily through ${recurrenceEndDate} (default: last displayed date)`
+        : '- Repeats: Daily with no end date')
+      if (meetingLink) proposalLines.push(`- Meeting link: ${meetingLink}`)
+      if (categoryLabel) proposalLines.push(`- Category: ${categoryLabel}`)
+      if (description) proposalLines.push(`- Description: ${description}`)
+      proposalLines.push('', 'Use "Approve and create" to save it to the calendar grid, or "Cancel" to discard it.')
+
+      return {
+        message: proposalLines.join('\n'),
+        action: 'none',
+        remaining: data.remaining,
+        limit: data.limit,
+        systemPrompt: data.systemPrompt,
+        ctas: [
+          { label: 'Approve and create', sendPrompt: AI_TIME_ITEM_APPROVE_PROMPT },
+          { label: 'Cancel', sendPrompt: AI_TIME_ITEM_CANCEL_PROMPT },
+        ],
+        retryToken: data.retryToken,
+      }
+    }
+
     const requestedTimezone = inferRequestedTimezoneForAiResponse(
       message,
       typeof data?.explanation === 'string' ? data.explanation : '',
@@ -11139,7 +11490,7 @@ function TimeManagementWorkspace() {
     for (const action of finalActions) {
       await runTimeManagementAiAction(action, applied, issues)
     }
-    if (finalActions.length === 0 && isMutationRequest(message)) {
+    if (finalActions.length === 0 && isMutationRequest(message) && !data.needsClarification) {
       issues.push('The request asks for a change, but no actions were returned, so nothing was changed. Return the supported actions that perform it, or explain exactly why it is not possible and what the user can do instead.')
     }
 
@@ -11157,7 +11508,7 @@ function TimeManagementWorkspace() {
     const actionLog = applied.length > 0
       ? `\n\nApplied actions:\n- ${applied.join('\n- ')}`
       : ''
-    const whereToFind = /where to find results:/i.test(`${summary}\n${details}`)
+    const whereToFind = applied.length === 0 || /where to find results:/i.test(`${summary}\n${details}`)
       ? ''
       : '\n\nWhere to find results: Left side panel -> Time Management Tools.'
     const action = applied.length > 0 ? 'configure_time_management' : 'none'
@@ -11173,12 +11524,17 @@ function TimeManagementWorkspace() {
     }
   }, [
     activeModeId,
+    activeSourceIds,
     canCreateMoreModes,
     categories,
     events,
     expandedSections,
     isHiddenModeEnabled,
     isLeftPanelOpen,
+    isModesLoading,
+    isSourcesLoading,
+    isModeDataReady,
+    isSourceDataReady,
     modes,
     quickTemplates.length,
     quickTemplatesMainExpanded,
@@ -11190,6 +11546,7 @@ function TimeManagementWorkspace() {
     timeBackgrounds,
     resolveActionTimezone,
     visibleItems,
+    visibleDays,
     tzState.additional,
     tzState.all,
     tzState.primary,
@@ -11395,6 +11752,7 @@ function TimeManagementWorkspace() {
       })}
       {weekDays.map((day, dayIndex) => {
         if (!visibleDayIndexSet.has(dayIndex)) return null
+        const isToday = isSameDay(day, nowTick)
         const isHighlightedDay = highlightedDay ? isSameDay(day, highlightedDay) : false
         return (
           <Fragment key={`${position}-${day.toISOString()}`}>
@@ -11413,8 +11771,11 @@ function TimeManagementWorkspace() {
             ))}
           <div
             data-calendar-day-header={dayIndex}
+            aria-current={isToday ? 'date' : undefined}
             className={`relative border-r border-border px-2 py-2 text-center text-xs font-semibold text-foreground last:border-r-0 transition-shadow ${
-              isHighlightedDay ? 'bg-primary-subtle ring-2 ring-inset ring-primary' : ''
+              isToday ? 'bg-info-subtle' : isHighlightedDay ? 'bg-primary-subtle' : ''
+            } ${
+              isHighlightedDay ? 'ring-2 ring-inset ring-primary' : ''
             }`}
           >
             <div>{format(day, 'EEE')}</div>
@@ -11949,30 +12310,55 @@ function TimeManagementWorkspace() {
 
                   {expandedSections.has('month') && (
                     <div id="time-management-section-month">
-                      <div className="mb-2 mt-2 flex items-center justify-end gap-0.5">
-                        <IconButton
-                          label="Previous month"
-                          icon={<ChevronLeft />}
-                          onClick={() => setMiniCalMonth((prev) => subMonths(prev, 1))}
-                        />
+                      <div className="@container/month-nav mb-2 mt-2 flex items-center justify-center gap-1">
                         <Button
                           emphasis="ghost"
                           size="compact"
+                          aria-label="Previous month"
+                          className="min-w-0 flex-1 gap-1 px-2"
+                          onClick={() => setMiniCalMonth((prev) => subMonths(prev, 1))}
+                        >
+                          <ChevronLeft aria-hidden="true" className="h-4 w-4 shrink-0" />
+                          <span className="hidden whitespace-nowrap @xs/month-nav:inline">Previous month</span>
+                        </Button>
+                        <Button
+                          emphasis="ghost"
+                          size="compact"
+                          className="shrink-0"
                           onClick={() => setMiniCalMonth(startOfMonth(new Date()))}
                           title="Jump to today"
                         >
                           Today
                         </Button>
-                        <IconButton
-                          label="Next month"
-                          icon={<ChevronRight />}
+                        <Button
+                          emphasis="ghost"
+                          size="compact"
+                          aria-label="Next month"
+                          className="min-w-0 flex-1 gap-1 px-2"
                           onClick={() => setMiniCalMonth((prev) => addMonths(prev, 1))}
-                        />
+                        >
+                          <span className="hidden whitespace-nowrap @xs/month-nav:inline">Next month</span>
+                          <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0" />
+                        </Button>
                       </div>
 
                       <div className="rounded-md border border-border/80 bg-card p-2">
                         <div className="mb-1.5 flex items-center justify-between gap-1.5 text-xs font-semibold text-muted-foreground">
-                          <span>{format(miniCalMonth, 'MMMM yyyy')}</span>
+                          <Button
+                            emphasis="ghost"
+                            size="compact"
+                            aria-label={`Choose month, ${format(miniCalMonth, 'MMMM yyyy')}`}
+                            aria-expanded={isMonthPickerOpen}
+                            aria-controls="time-management-month-picker-options"
+                            className="min-w-0 justify-start gap-1 px-2"
+                            onClick={() => setIsMonthPickerOpen((open) => !open)}
+                          >
+                            {format(miniCalMonth, 'MMMM yyyy')}
+                            <ChevronDown
+                              aria-hidden="true"
+                              className={`h-3 w-3 shrink-0 ${isMonthPickerOpen ? 'rotate-180' : ''}`}
+                            />
+                          </Button>
                           <Button
                             emphasis="outline"
                             size="compact"
@@ -11981,6 +12367,31 @@ function TimeManagementWorkspace() {
                           >
                             +1Y
                           </Button>
+                        </div>
+                        <div
+                          id="time-management-month-picker-options"
+                          role="group"
+                          aria-label="Select month"
+                          hidden={!isMonthPickerOpen}
+                          className="mb-2 grid grid-cols-2 gap-1"
+                        >
+                          {Array.from({ length: 12 }, (_, monthIndex) => {
+                            const month = new Date(miniCalMonth.getFullYear(), monthIndex, 1)
+                            return (
+                              <ToggleButton
+                                key={monthIndex}
+                                size="compact"
+                                pressed={monthIndex === miniCalMonth.getMonth()}
+                                onPressedChange={() => {
+                                  setMiniCalMonth(month)
+                                  setIsMonthPickerOpen(false)
+                                }}
+                                className="w-full min-w-0"
+                              >
+                                {format(month, 'MMMM')}
+                              </ToggleButton>
+                            )
+                          })}
                         </div>
                         <div className="grid grid-cols-7 gap-1 text-center text-[10px] text-muted-foreground">
                           {['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((label, idx) => (
@@ -12172,11 +12583,18 @@ function TimeManagementWorkspace() {
                           <Button
                             emphasis="outline"
                             size="compact"
+                            onClick={() => navigate('/settings?tab=calendar')}
+                            className="ml-auto"
+                          >
+                            Settings
+                          </Button>
+                          <Button
+                            emphasis="outline"
+                            size="compact"
                             icon={<RefreshCw className="h-3.5 w-3.5" />}
                             loading={isExternalSyncing}
                             onClick={handleRefreshCurrentWeek}
                             disabled={enabledExternalSources.length === 0}
-                            className="ml-auto"
                             title={enabledExternalSources.length === 0 ? 'Enable at least one connected calendar to sync the current week.' : 'Sync the selected connected calendars for the current week'}
                           >
                             Sync
@@ -12925,7 +13343,7 @@ function TimeManagementWorkspace() {
                           dateSeed={recurrenceEditorDateSeed}
                           readOnly={isSelectedRecurrenceReadOnly}
                           conditionalSeries={Boolean(selectedEvent?.recurrence_id)}
-                          headerAction={recurrenceStatusPanel}
+                                    headerAction={recurrenceStatusPanel}
                           compact
                         />
                       </div>
@@ -13255,8 +13673,8 @@ function TimeManagementWorkspace() {
                                 fullWidth
                                 icon={<Send className="h-4 w-4" />}
                                 onClick={openExportDialog}
-                                disabled={oauthCalendars.length === 0}
-                                title={oauthCalendars.length === 0 ? 'Connect a Google Calendar in Settings to export.' : 'Export this item to a connected calendar'}
+                                disabled={!selectedEvent || selectedEvent.id.startsWith('pending-')}
+                                title="Export this item to a connected calendar or Discord"
                               >
                                 Export
                               </Button>
@@ -13276,8 +13694,8 @@ function TimeManagementWorkspace() {
                                 fullWidth
                                 icon={<Send className="h-4 w-4" />}
                                 onClick={openExportDialog}
-                                disabled={oauthCalendars.length === 0}
-                                title={oauthCalendars.length === 0 ? 'Connect a Google Calendar in Settings to export.' : 'Export this item to a connected calendar'}
+                                disabled={!selectedEvent || selectedEvent.id.startsWith('pending-')}
+                                title="Export this item to a connected calendar or Discord"
                               >
                                 Export
                               </Button>
@@ -13455,15 +13873,30 @@ function TimeManagementWorkspace() {
         closeLabel={isPhoneLayout && selectionDraft && !selectedItem ? 'Cancel' : 'Close'}
         toolbarExtra={
           !(selectedItem && isSelectedReadOnly) ? (
-            <Button
-              emphasis="outline"
-              size="compact"
-              icon={<MapPin className="h-3.5 w-3.5" />}
-              onClick={toggleLocationFieldVisible}
-              title={isLocationFieldVisible ? 'Hide the location field' : 'Add a location for this time item'}
-            >
-              {locationToggleLabel}
-            </Button>
+            <FullViewLabelPicker
+              categories={categories}
+              categoryIds={draft.categoryIds}
+              onToggle={(categoryId, selected) => {
+                setDraft((prev) => ({
+                  ...prev,
+                  categoryIds: selected
+                    ? prev.categoryIds.includes(categoryId) ? prev.categoryIds : [...prev.categoryIds, categoryId]
+                    : prev.categoryIds.filter((id) => id !== categoryId),
+                }))
+              }}
+              isPhoneLayout={isPhoneLayout}
+              locationControl={(
+                <Button
+                  emphasis="outline"
+                  size="compact"
+                  icon={<MapPin className="h-3.5 w-3.5" />}
+                  onClick={toggleLocationFieldVisible}
+                  title={isLocationFieldVisible ? 'Hide the location field' : 'Add a location for this time item'}
+                >
+                  {locationToggleLabel}
+                </Button>
+              )}
+            />
           ) : null
         }
         locationField={
@@ -13486,41 +13919,70 @@ function TimeManagementWorkspace() {
             </div>
           ) : null
         }
-        beforeTitleContent={
-          (selectionDraft && !selectedItem) || (selectedItem && !isSelectedReadOnly) ? (
-            <div className="mb-3 shrink-0 overflow-hidden rounded-lg border border-border bg-card text-xs">
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  if (selectionDraft && !selectedItem) {
-                    setIsSelectionAdjusterExpanded((prev) => !prev)
-                    return
+        beforeTitleContent={(toolsRevealed) => {
+          const canAdjustTime = toolsRevealed && Boolean((selectionDraft && !selectedItem) || (selectedItem && !isSelectedReadOnly))
+          const timeAdjusterOpen = canAdjustTime && isTimeAdjusterExpanded
+          return (
+            <div data-testid="full-view-time-controls" className="mb-3 shrink-0">
+              {selectionDraft && !selectedItem && !movingItemId && (
+                <div className="mb-2">
+                  <Button
+                    emphasis="outline"
+                    size="compact"
+                    className={isPhoneLayout ? 'min-h-11' : undefined}
+                    onClick={() => {
+                      const selected = multiSelectedItemIds.size > 0
+                        ? handleAddOverlappingItemsToMultiSelect()
+                        : handleSelectOverlappingItems()
+                      if (selected) {
+                        setIsFullEditorOpen(false)
+                        setAutoFocusTitleOnEditorOpen(false)
+                        openMobileCalendarSurface()
+                      }
+                    }}
+                  >
+                    {multiSelectedItemIds.size > 0 ? 'Add to Multi-select' : 'Select Overlapping Items'}
+                  </Button>
+                  {clipboardStatus === 'No time items overlap this selection.' && (
+                    <p role="status" className="mt-1 text-xs text-muted-foreground">{clipboardStatus}</p>
+                  )}
+                </div>
+              )}
+              <RecurrenceEditor
+                value={draft.recurrenceRule}
+                onChange={(nextRule) => setDraft((prev) => ({ ...prev, recurrenceRule: nextRule }))}
+                expanded={showItemRecurrencePanel && !timeAdjusterOpen}
+                onExpandedChange={(expanded) => {
+                  if (expanded) {
+                    setIsSelectionAdjusterExpanded(false)
+                    setIsItemAdjusterExpanded(false)
                   }
-                  setIsItemAdjusterExpanded((prev) => !prev)
+                  setShowItemRecurrencePanel(expanded)
                 }}
-                onKeyDown={(event) => {
-                  if (event.key !== 'Enter' && event.key !== ' ') return
-                  event.preventDefault()
-                  if (selectionDraft && !selectedItem) {
-                    setIsSelectionAdjusterExpanded((prev) => !prev)
-                    return
-                  }
-                  setIsItemAdjusterExpanded((prev) => !prev)
-                }}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 bg-muted/50 px-3 py-2 text-xs font-medium text-foreground transition-colors hover:bg-muted"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Clock3 className="h-3.5 w-3.5 text-muted-foreground" />
-                  {selectionDraft && !selectedItem ? 'Adjust selection time' : 'Adjust Time'}
-                </span>
-                <ChevronDown
-                  className={`h-3.5 w-3.5 text-muted-foreground transition-transform ${isTimeAdjusterExpanded ? 'rotate-180' : ''}`}
-                />
-              </div>
-
-              {isTimeAdjusterExpanded && (
-                <div className="space-y-1.5 p-2.5 text-[11px]">
+                dateSeed={recurrenceEditorDateSeed}
+                readOnly={isSelectedRecurrenceReadOnly}
+                conditionalSeries={Boolean(selectedEvent?.recurrence_id)}
+                headerAction={recurrenceStatusPanel}
+                stackHeaderAction={isPhoneLayout}
+                leadingControl={canAdjustTime ? (
+                  <Disclosure
+                    size="compact"
+                    title={selectionDraft && !selectedItem ? 'Adjust selection time' : 'Adjust Time'}
+                    icon={<Clock3 />}
+                    expanded={timeAdjusterOpen}
+                    panelId={fullViewTimeAdjusterPanelId}
+                    onToggle={(expanded) => {
+                      if (expanded) setShowItemRecurrencePanel(false)
+                      if (selectionDraft && !selectedItem) {
+                        setIsSelectionAdjusterExpanded(expanded)
+                      } else {
+                        setIsItemAdjusterExpanded(expanded)
+                      }
+                    }}
+                  />
+                ) : undefined}
+                leadingContent={timeAdjusterOpen ? (
+                <div id={fullViewTimeAdjusterPanelId} role="region" aria-label="Time adjustment" className="space-y-1.5 p-2.5 text-[11px]">
                   <div className="rounded-md border border-border bg-background px-2 py-1">
                     <span className="mb-1 block font-medium">Step interval</span>
                     <div className="grid grid-cols-3 gap-1">
@@ -13612,24 +14074,12 @@ function TimeManagementWorkspace() {
                     </Button>
                   </div>
                 </div>
-              )}
+                ) : undefined}
+              />
             </div>
-          ) : null
-        }
-      >
-        <div className="mb-3">
-          <RecurrenceEditor
-            value={draft.recurrenceRule}
-            onChange={(nextRule) => setDraft((prev) => ({ ...prev, recurrenceRule: nextRule }))}
-            expanded={showItemRecurrencePanel}
-            onExpandedChange={setShowItemRecurrencePanel}
-            dateSeed={recurrenceEditorDateSeed}
-            readOnly={isSelectedRecurrenceReadOnly}
-            conditionalSeries={Boolean(selectedEvent?.recurrence_id)}
-            headerAction={recurrenceStatusPanel}
-          />
-        </div>
-      </NoteEditorModal>
+          )
+        }}
+      />
 
       {showMainQuickTemplates && (
         <section
@@ -13978,7 +14428,7 @@ function TimeManagementWorkspace() {
               <IconButton
                 label={canZoomTimeOut ? `Zoom out time axis to ${formatTimeZoomLabel(stepTimeZoomLevel(slotMinutes, 1))} slots` : 'Time axis is fully zoomed out'}
                 emphasis="outline"
-                icon={<ZoomOut />}
+                icon={<DirectionalZoomIcon axis="vertical" direction="compress" />}
                 disabled={!canZoomTimeOut}
                 onClick={() => setSlotMinutes((prev) => stepTimeZoomLevel(prev, 1))}
               />
@@ -13990,7 +14440,7 @@ function TimeManagementWorkspace() {
               <IconButton
                 label={canZoomTimeIn ? `Zoom in time axis to ${formatTimeZoomLabel(stepTimeZoomLevel(slotMinutes, -1))} slots` : 'Time axis is fully zoomed in'}
                 emphasis="outline"
-                icon={<ZoomIn />}
+                icon={<DirectionalZoomIcon axis="vertical" direction="expand" />}
                 disabled={!canZoomTimeIn}
                 onClick={() => setSlotMinutes((prev) => stepTimeZoomLevel(prev, -1))}
               />
@@ -14101,7 +14551,7 @@ function TimeManagementWorkspace() {
               <IconButton
                 label={canZoomDaysOut ? `Show ${formatDayZoomLabel(zoomOutDayLevel(dayZoomLevel))}` : 'Day axis is fully zoomed out'}
                 emphasis="outline"
-                icon={<ZoomOut />}
+                icon={<DirectionalZoomIcon axis="horizontal" direction="expand" />}
                 disabled={!canZoomDaysOut}
                 onClick={() => changeDayZoomLevel(zoomOutDayLevel(dayZoomLevel))}
               />
@@ -14113,7 +14563,7 @@ function TimeManagementWorkspace() {
               <IconButton
                 label={canZoomDaysIn ? `Show ${formatDayZoomLabel(stepDayZoomLevel(dayZoomLevel, -1))}` : 'Day axis is fully zoomed in'}
                 emphasis="outline"
-                icon={<ZoomIn />}
+                icon={<DirectionalZoomIcon axis="horizontal" direction="compress" />}
                 disabled={!canZoomDaysIn}
                 onClick={() => changeDayZoomLevel(stepDayZoomLevel(dayZoomLevel, -1))}
               />
@@ -14247,6 +14697,7 @@ function TimeManagementWorkspace() {
               if (!visibleDayIndexSet.has(dayIndex)) return null
               const layout = dayLayouts[dayIndex]
               const selectionSegment = selectionDaySegments.find((segment) => segment.dayIndex === dayIndex)
+              const isToday = isSameDay(day, nowTick)
               const isHighlightedDay = highlightedDay ? isSameDay(day, highlightedDay) : false
               const isDropPreviewVisible =
                 isDraggingItem &&
@@ -14350,7 +14801,9 @@ function TimeManagementWorkspace() {
                 <div
                   key={day.toISOString()}
                   className={`relative border-r border-border last:border-r-0 transition-shadow ${
-                    isHighlightedDay ? 'bg-primary-subtle ring-2 ring-inset ring-primary' : ''
+                    isToday ? 'bg-info-subtle' : isHighlightedDay ? 'bg-primary-subtle' : ''
+                  } ${
+                    isHighlightedDay ? 'ring-2 ring-inset ring-primary' : ''
                   }`}
                   ref={(element) => {
                     if (repeatIndex === CALENDAR_REPEAT_MIDDLE_INDEX) {
@@ -14373,7 +14826,7 @@ function TimeManagementWorkspace() {
                     if (touchGridSelection.suppressCompatibilityMouse()) return
                     if (isSelecting) {
                       const minute = minuteFromPointer(event)
-                      updateSelection(dayIndex, minute)
+                      updateSelection(minute, event.clientX)
                       return
                     }
                     if (isResizing) return
@@ -14450,7 +14903,9 @@ function TimeManagementWorkspace() {
                     if (isTemplateSelectionMode) return
                     selectionAnchorDayColumnRef.current = event.currentTarget
                     const minute = minuteFromPointer(event)
-                    void startSelectionWithUnsavedGuard(dayIndex, minute, { x: event.clientX, y: event.clientY })
+                    if (startSelectionWithUnsavedGuard(dayIndex, minute, { x: event.clientX, y: event.clientY })) {
+                      event.preventDefault()
+                    }
                   }}
                   onPointerDown={(event) => {
                     if (event.pointerType === 'mouse') return
@@ -14490,10 +14945,10 @@ function TimeManagementWorkspace() {
                   }}
                   onPointerMove={(event) => {
                     if (event.pointerType === 'mouse' || event.pointerType === 'touch') return
-                    if (!isSelecting || !selectionDraft || selectionDraft.dayIndex !== dayIndex) return
+                    if (!isSelecting || !selectionDraft) return
                     event.preventDefault()
                     const minute = minuteFromPointer(event as unknown as MouseEvent<HTMLDivElement>)
-                    updateSelection(dayIndex, minute)
+                    updateSelection(minute, event.clientX)
                   }}
                   onPointerUp={(event) => {
                     if (event.pointerType === 'mouse') return
@@ -15182,6 +15637,16 @@ function TimeManagementWorkspace() {
           showCloseButton
           closeLabel="Close export dialog"
         >
+            {selectedEvent && (
+              <DiscordEventExport eventId={selectedEvent.id} kind="user_event" occurrenceStart={selectedItem?.occurrenceStartTime ?? selectedEvent.start_time}
+                disabled={isSelectedItemDirty || isAutoSaving || Boolean(autoSaveError)}
+                onSavedClose={() => {
+                  setExportDialogOpen(false)
+                  setSelectedItemId(null)
+                  notifyTimeManagementDataChanged('discord-description-saved')
+                  void fetchEvents({ silent: true, force: true, authoritative: true })
+                }} />
+            )}
 
             {oauthCalendars.length === 0 ? (
               <div className="rounded-md border border-dashed border-border px-2.5 py-3 text-xs text-muted-foreground">
@@ -15283,13 +15748,20 @@ function TimeManagementWorkspace() {
         >
           <p className="font-semibold">Unsaved changes detected</p>
           <p className="mt-1 text-[11px]">
-            {pendingUnsavedAction.type === 'switch-item'
-              ? 'Save this item before switching to another one?'
-              : pendingUnsavedAction.type === 'create-new-item'
-                ? 'Save this item before creating a new time item?'
-                : 'Save this item before creating a new selection?'}
+            {getPendingUnsavedActionMessage(pendingUnsavedAction)}
           </p>
-          <div className="mt-2 flex items-center justify-end gap-2">
+          <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+            {pendingUnsavedAction.type === 'leave-page' && (
+              <Button
+                emphasis="outline"
+                intent="danger"
+                size="compact"
+                onClick={leavePageWithoutSaving}
+                disabled={isPendingUnsavedActionSaving}
+              >
+                Leave without saving
+              </Button>
+            )}
             <Button
               emphasis="outline"
               size="compact"
@@ -15316,22 +15788,29 @@ function TimeManagementWorkspace() {
       <ConfirmDialog
         open={Boolean(pendingUnsavedAction && isPhoneLayout)}
         title="Unsaved changes"
-        message={pendingUnsavedAction
-          ? pendingUnsavedAction.type === 'switch-item'
-            ? 'Save this item before switching to another one?'
-            : pendingUnsavedAction.type === 'create-new-item'
-              ? 'Save this item before creating a new time item?'
-              : 'Save this item before creating a new selection?'
-          : ''}
+        message={pendingUnsavedAction ? getPendingUnsavedActionMessage(pendingUnsavedAction) : ''}
         confirmText={isPendingUnsavedActionSaving ? 'Saving...' : 'Save and continue'}
         cancelText="Keep editing"
+        intent="primary"
         onCancel={() => {
           setPendingUnsavedAction(null)
           setPendingUnsavedAnchor(null)
           setIsPendingUnsavedActionSaving(false)
         }}
         onConfirm={() => { void handlePendingUnsavedActionConfirm() }}
-      />
+      >
+        {pendingUnsavedAction?.type === 'leave-page' && (
+          <Button
+            emphasis="outline"
+            intent="danger"
+            size="compact"
+            onClick={leavePageWithoutSaving}
+            disabled={isPendingUnsavedActionSaving}
+          >
+            Leave without saving
+          </Button>
+        )}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={Boolean(categoryDeleteTarget)}

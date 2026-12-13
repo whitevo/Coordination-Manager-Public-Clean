@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import type { ReactNode } from 'react'
-import { render, screen, fireEvent, act } from '@testing-library/react'
+import { render, screen, fireEvent, act, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -8,6 +8,7 @@ import CoordinateEventsPage from '../CoordinateEventsPage'
 import { apiClient } from '../../lib/api-client'
 import { MOBILE_NAVIGATION_PANEL_DISMISS_EVENT } from '../../hooks/use-mobile-navigation-panel-dismiss'
 import { OVERLAY_BASE_Z, OVERLAY_SCRIM } from '../../lib/overlay-layers'
+import type { MarkdownComposerProps } from '../time-management-markdown-composer'
 
 const { showToast } = vi.hoisted(() => ({ showToast: vi.fn() }))
 
@@ -18,6 +19,7 @@ vi.mock('../../lib/api-client', () => ({
     put: vi.fn(),
     delete: vi.fn(),
   },
+  dedupedGet: (url: string) => apiClient.get(url),
 }))
 
 vi.mock('../../contexts/AuthContext', () => ({
@@ -36,6 +38,15 @@ vi.mock('../../components/Toast', () => ({
 
 vi.mock('../../components/TimezoneSelector', () => ({
   default: () => <div data-testid="timezone-selector" />,
+}))
+
+vi.mock('../../components/lazy-time-management-editor', () => ({
+  MarkdownComposer: ({ value, onChange, readOnly, toolbarExtra }: MarkdownComposerProps) => (
+    <div>
+      {toolbarExtra}
+      <textarea aria-label="Event description" value={value} readOnly={readOnly} onChange={event => onChange(event.target.value)} />
+    </div>
+  ),
 }))
 
 vi.mock('../../lib/use-timezones', () => ({
@@ -113,6 +124,9 @@ describe('CoordinateEventsPage network filters', { timeout: 20000 }, () => {
     window.localStorage.clear()
 
     vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/api/time-management/modes') {
+        return { data: { activeModeId: 'mode-main', modes: [{ id: 'mode-main', name: 'Main' }] } }
+      }
       if (url === '/api/user-events') {
         return {
           data: {
@@ -177,6 +191,387 @@ describe('CoordinateEventsPage network filters', { timeout: 20000 }, () => {
     vi.clearAllMocks()
   })
 
+  const cell = (container: HTMLElement, date: string, time: string) => {
+    const element = container.querySelector<HTMLElement>(`[data-event-cell="${date}_${time}"]`)
+    if (!element) throw new Error(`Missing cell ${date} ${time}`)
+    return element
+  }
+
+  it('keeps an imported Discord series visible in later weeks when a newer single copy shares its first day', async () => {
+    window.localStorage.setItem('coordinateEventsNetworkFilterModes', JSON.stringify({ 'Secret Swarm': 'all' }))
+    const originalGet = vi.mocked(apiClient.get).getMockImplementation()
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/api/user-events') return { data: { events: [
+        makeEvent({ id: 'discord-series', title: 'Discord weekly', external_event_id: 'discord:server:event',
+          source_id: 'mode-main', recurrence_rule: { type: 'custom', unit: 'week', interval: 1, weekDays: [2] } }),
+        makeEvent({ id: 'synced-single', title: 'Discord weekly', source_type: 'google_oauth',
+          source_id: 'calendar-1', updated_at: '2026-06-02T00:00:00Z' }),
+      ] } }
+      if (!originalGet) throw new Error('Missing API mock')
+      return originalGet(url)
+    })
+    await act(async () => { render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>) })
+    await flushPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Next week' }))
+    await flushPage()
+    expect(screen.getByTitle('Discord weekly (recurring)')).toBeInTheDocument()
+  })
+
+  it('shows available calendar destinations in order with Discord directly accessible', async () => {
+    await act(async () => {
+      render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    })
+    await flushPage()
+    fireEvent.click(screen.getByTitle(teamEventTitle))
+    const dialog = screen.getByRole('dialog', { name: teamEventTitle })
+    const actions = within(dialog).getByText('Add to').nextElementSibling
+    expect(actions).not.toBeNull()
+    expect(within(actions as HTMLElement).getAllByRole('button').map(button => button.textContent)).toEqual([
+      'Google', 'Discord', '.ics',
+    ])
+    expect(within(actions as HTMLElement).getByRole('link', { name: /Outlook/ })).toBeInTheDocument()
+    expect(Array.from(actions!.children).map(element => element.textContent)).toEqual([
+      'Google', 'Outlook', 'Discord', '.ics',
+    ])
+  })
+
+  it('lists enabled Discord calendars, selects the requested server, and retains disabled sync preferences', async () => {
+    const activeGuildId = '123456789012345678'
+    const fallback = vi.mocked(apiClient.get).getMockImplementation()
+    vi.mocked(apiClient.get).mockImplementation(async (url, config) => {
+      if (url === '/api/calendar-sources') return { data: { sources: [
+        { id: 'active-discord', source_type: 'discord_events', discord_guild_id: activeGuildId, display_name: 'Enabled Discord', color: '#123456', is_active: true },
+        { id: 'disabled-discord', source_type: 'discord_events', discord_guild_id: '223456789012345678', display_name: 'Disabled Discord', color: '#123456', is_active: false },
+      ] } }
+      if (url === '/api/user-events/sync-prefs') return { data: { prefs: [
+        { source_type: 'discord_events', source_id: 'disabled-discord', range_months: 12, auto_publish_new: false },
+      ] } }
+      if (url === '/api/discord/integration') return { data: { integration: { bot_verified: true, discord_username: 'member' } } }
+      if (url === '/api/discord/events/calendar-settings') return { data: { defaultDurationMinutes: 60 } }
+      if (url === '/api/discord/events/guilds') return { data: { guilds: [
+        { id: '223456789012345678', name: 'Other server', canCreate: false, channels: [] },
+        { id: activeGuildId, name: 'Enabled Discord', canCreate: false, channels: [] },
+      ] } }
+      return fallback?.(url, config)
+    })
+    render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    await flushPage()
+    expect(apiClient.post).not.toHaveBeenCalledWith('/api/user-events/sync-imports', expect.anything())
+    expect(apiClient.put).toHaveBeenCalledWith('/api/user-events/sync-prefs', expect.objectContaining({
+      prefs: expect.arrayContaining([expect.objectContaining({ source_id: 'disabled-discord' })]),
+    }))
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+    await flushPage()
+    expect(screen.getByRole('button', { name: /Enabled Discord/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Disabled Discord/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Enabled Discord/ }))
+    await flushPage()
+    expect(screen.getByLabelText('Discord server')).toHaveValue(activeGuildId)
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Import Events' })).getByRole('button', { name: 'Close' }))
+    expect(screen.getByRole('button', { name: /Enabled Discord/ })).toBeInTheDocument()
+  })
+
+  it.each(['close button', 'Escape', 'outside click'])('returns from Discord import to the source chooser on %s', async dismissal => {
+    const fallback = vi.mocked(apiClient.get).getMockImplementation()
+    vi.mocked(apiClient.get).mockImplementation(async (url, config) => {
+      if (url === '/api/discord/integration') return { data: { integration: null } }
+      if (url === '/api/discord/events/calendar-settings') return { data: { defaultDurationMinutes: 60 } }
+      return fallback?.(url, config)
+    })
+    render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+    const dialog = screen.getByRole('dialog', { name: 'Import Events' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Import from Discord' }))
+    await flushPage()
+    expect(within(dialog).queryByRole('button', { name: 'Back to import sources' })).not.toBeInTheDocument()
+    if (dismissal === 'close button') {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    } else if (dismissal === 'Escape') {
+      fireEvent.keyDown(within(dialog).getByLabelText('Discord server'), { key: 'Escape' })
+    } else {
+      vi.stubGlobal('PointerEvent', MouseEvent)
+      try {
+        const scrim = dialog.parentElement!
+        fireEvent.pointerDown(scrim, { button: 0 })
+        fireEvent.pointerUp(scrim, { button: 0 })
+        fireEvent.click(scrim)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
+    const chooser = screen.getByRole('dialog', { name: 'Import Events' })
+    expect(within(chooser).getByRole('button', { name: 'Import from Discord' })).toHaveFocus()
+    expect(within(chooser).queryByRole('button', { name: 'Back to import sources' })).not.toBeInTheDocument()
+    fireEvent.click(within(chooser).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog', { name: 'Import Events' })).not.toBeInTheDocument()
+  })
+
+  it('enters creation mode and opens the editor only after releasing a single-day range', async () => {
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Event' }))
+    expect(screen.queryByRole('dialog', { name: 'Create Event' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Cancel selection' })).toBeInTheDocument()
+    fireEvent.mouseDown(cell(container, '2026-06-10', '11:00'))
+    fireEvent.mouseEnter(cell(container, '2026-06-10', '10:00'))
+    expect(screen.queryByRole('dialog', { name: 'Create Event' })).not.toBeInTheDocument()
+    fireEvent.mouseUp(cell(container, '2026-06-10', '10:00'))
+    await flushPage()
+    expect(screen.getByRole('dialog', { name: 'Create Event' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Start Date')).toHaveValue('2026-06-10')
+    expect(screen.getByLabelText('Start Time (UTC)')).toHaveValue('10:00')
+    expect(screen.getByLabelText('End Time (UTC)')).toHaveValue('12:00')
+    expect(screen.getByLabelText('Event title')).toHaveFocus()
+  })
+
+  it('preserves ordinary bulk selection and rejects multi-day creation selections', async () => {
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.mouseDown(cell(container, '2026-06-10', '13:00'))
+    fireEvent.mouseUp(cell(container, '2026-06-10', '13:00'))
+    expect(screen.getByRole('button', { name: 'Make Public' })).toBeInTheDocument()
+    expect(screen.queryByRole('dialog', { name: 'Create Event' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Event' }))
+    fireEvent.mouseDown(cell(container, '2026-06-10', '10:00'))
+    fireEvent.mouseEnter(cell(container, '2026-06-11', '11:00'))
+    fireEvent.mouseUp(cell(container, '2026-06-11', '11:00'))
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('single day'), 'error')
+    expect(screen.queryByRole('dialog', { name: 'Create Event' })).not.toBeInTheDocument()
+    fireEvent.keyDown(cell(container, '2026-06-10', '10:00'), { key: 'Enter' })
+    await flushPage()
+    expect(screen.getByRole('dialog', { name: 'Create Event' })).toBeInTheDocument()
+  })
+
+  it('cancels creation mode with Escape without opening or saving an editor', async () => {
+    render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Event' }))
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('button', { name: 'Cancel selection' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('dialog', { name: 'Create Event' })).not.toBeInTheDocument()
+    expect(apiClient.post).not.toHaveBeenCalled()
+  })
+
+  it('saves adjusted dates, location, link, recurrence, formatting, and public visibility', async () => {
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { event: makeEvent({ id: 'created', title: 'New meeting' }) } })
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Event' }))
+    fireEvent.keyDown(cell(container, '2026-06-10', '10:00'), { key: 'Enter' })
+    await flushPage()
+    fireEvent.change(screen.getByLabelText('Event title'), { target: { value: 'New meeting' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start -60m' }))
+    fireEvent.change(screen.getByLabelText('End Date'), { target: { value: '2026-06-11' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Location' }))
+    fireEvent.change(screen.getByLabelText('Location / meeting link'), { target: { value: 'https://example.com/meet' } })
+    expect(screen.queryByLabelText('Meeting Link')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Recurrence' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Weekly' }))
+    fireEvent.change(screen.getByLabelText('Event description'), { target: { value: '**Agenda**\n\n- Discussion' } })
+    fireEvent.click(screen.getByRole('switch', { name: 'Publish to Events Calendar' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await flushPage()
+    expect(apiClient.post).toHaveBeenCalledWith('/api/user-events', {
+      title: 'New meeting', description: '**Agenda**\n\n- Discussion',
+      location: 'https://example.com/meet', meeting_link: 'https://example.com/meet',
+      start_time: '2026-06-10T09:00:00.000Z', end_time: '2026-06-11T11:00:00.000Z',
+      is_public: true, recurrence_rule: { type: 'weekly' }, source_id: 'mode-main',
+    })
+    expect(screen.queryByRole('dialog', { name: 'Create Event' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Keep current view' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Secret Swarm filter Hide' }))
+    expect(screen.getByTitle('New meeting')).toBeInTheDocument()
+  })
+
+  async function openCreateEditor(container: HTMLElement, title = 'New event') {
+    fireEvent.click(screen.getByRole('button', { name: 'Create Event' }))
+    fireEvent.keyDown(cell(container, '2026-06-10', '10:00'), { key: 'Enter' })
+    await flushPage()
+    fireEvent.change(screen.getByLabelText('Event title'), { target: { value: title } })
+  }
+
+  it('uses the sole mode automatically and saves a physical location without a meeting link', async () => {
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { event: makeEvent({ title: 'Room event' }) } })
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    await openCreateEditor(container, 'Room event')
+    expect(screen.getByText('Calendar Mode: Main')).toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Calendar Mode' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Location' }))
+    fireEvent.change(screen.getByLabelText('Location / meeting link'), { target: { value: 'Room A' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await flushPage()
+    expect(apiClient.post).toHaveBeenCalledWith('/api/user-events', expect.objectContaining({
+      source_id: 'mode-main', location: 'Room A', meeting_link: null,
+    }))
+  })
+
+  it('defaults to the active mode and saves to another mode without activating it', async () => {
+    const baseGet = vi.mocked(apiClient.get).getMockImplementation()!
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => url === '/api/time-management/modes'
+      ? { data: { activeModeId: 'mode-work', modes: [{ id: 'mode-main', name: 'Main' }, { id: 'mode-work', name: 'Work' }] } }
+      : baseGet(url))
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { event: makeEvent({ title: 'Mode event', source_id: 'mode-main' }) } })
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    await openCreateEditor(container, 'Mode event')
+    expect(screen.getByRole('combobox', { name: 'Calendar Mode' })).toHaveValue('mode-work')
+    fireEvent.change(screen.getByRole('combobox', { name: 'Calendar Mode' }), { target: { value: 'mode-main' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await flushPage()
+    expect(apiClient.post).toHaveBeenCalledOnce()
+    expect(apiClient.post).toHaveBeenCalledWith('/api/user-events', expect.objectContaining({ source_id: 'mode-main' }))
+    expect(screen.getByText(/saved to Calendar Mode "Main"/)).toBeInTheDocument()
+  })
+
+  it('keeps the draft and blocks creation when modes fail to load until retry succeeds', async () => {
+    const baseGet = vi.mocked(apiClient.get).getMockImplementation()!
+    let modesFail = true
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/api/time-management/modes' && modesFail) throw new Error('Modes unavailable')
+      return baseGet(url)
+    })
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    await openCreateEditor(container, 'Keep mode draft')
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled()
+    expect(screen.getByRole('alert')).toHaveTextContent('Modes unavailable')
+    modesFail = false
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Calendar Modes' }))
+    await flushPage()
+    expect(screen.getByLabelText('Event title')).toHaveValue('Keep mode draft')
+    expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled()
+    expect(apiClient.post).not.toHaveBeenCalled()
+  })
+
+  it('explains hidden network and private filters, and updates only the view when choices are applied', async () => {
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { event: makeEvent({ title: 'Hidden creation', source_id: 'mode-main' }) } })
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Only Public' }))
+    await openCreateEditor(container, 'Hidden creation')
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await flushPage()
+    const writesBeforeViewChange = vi.mocked(apiClient.put).mock.calls.length
+    const dialog = screen.getByRole('dialog', { name: 'Event created, but hidden from your current view' })
+    expect(dialog).toHaveTextContent('View status: Hide')
+    expect(dialog).toHaveTextContent('Show Only Public is enabled and this event is private')
+    expect(screen.queryByTitle('Hidden creation')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^Pin network/ }))
+    await flushPage()
+    expect(dialog).toHaveTextContent('View status: Pin')
+    expect(screen.queryByTitle('Hidden creation')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^Show private events/ }))
+    await flushPage()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByTitle('Hidden creation')).toBeInTheDocument()
+    expect(apiClient.post).toHaveBeenCalledOnce()
+    expect(vi.mocked(apiClient.put).mock.calls).toHaveLength(writesBeforeViewChange)
+    expect(screen.getByRole('checkbox', { name: 'Show Only Public' })).not.toBeChecked()
+  })
+
+  it('offers focus visibility for a network excluded by another Only filter and clears other pins', async () => {
+    localStorage.setItem('coordinateEventsNetworkFilterModes', JSON.stringify({ 'Secret Swarm': 'all', 'Team Calendar': 'focus' }))
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { event: makeEvent({ title: 'Focused creation' }) } })
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    await openCreateEditor(container, 'Focused creation')
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await flushPage()
+    expect(screen.getByRole('dialog')).toHaveTextContent('Another network is set to Only')
+    fireEvent.click(screen.getByRole('button', { name: /^Show only this network/ }))
+    await flushPage()
+    expect(screen.getByTitle('Focused creation')).toBeInTheDocument()
+    expect(screen.queryByTitle(teamEventTitle)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Secret Swarm filter Only' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Team Calendar filter All' })).toBeInTheDocument()
+  })
+
+  it('does not show the visibility question for a visible creation', async () => {
+    vi.mocked(apiClient.post).mockResolvedValue({ data: { event: makeEvent({ title: 'Visible creation' }) } })
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Secret Swarm filter Hide' }))
+    await openCreateEditor(container, 'Visible creation')
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await flushPage()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByTitle('Visible creation')).toBeInTheDocument()
+  })
+
+  it('updates network visibility immediately in public-only mode without refetching events', async () => {
+    const baseGet = vi.mocked(apiClient.get).getMockImplementation()!
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => url === '/api/user-events'
+      ? { data: { events: [makeEvent({ id: 'main-public', title: 'Main public', is_public: true }),
+        makeEvent({ id: 'team-public', title: 'Team public', is_public: true, source_type: 'google_oauth', source_id: 'calendar-1',
+          start_time: '2026-06-10T13:00:00Z', end_time: '2026-06-10T14:00:00Z' })] } }
+      : baseGet(url))
+    render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Only Public' }))
+    expect(screen.queryByTitle('Main public')).not.toBeInTheDocument()
+    expect(screen.getByTitle('Team public')).toBeInTheDocument()
+    const reads = vi.mocked(apiClient.get).mock.calls.length
+    fireEvent.click(screen.getByRole('button', { name: 'Secret Swarm filter Hide' }))
+    expect(screen.getByTitle('Main public')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Team Calendar filter All' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Team Calendar filter Pin' }))
+    expect(screen.queryByTitle('Main public')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Team Calendar filter Only' }))
+    expect(screen.queryByTitle('Team public')).not.toBeInTheDocument()
+    expect(screen.getByTitle('Main public')).toBeInTheDocument()
+    expect(vi.mocked(apiClient.get).mock.calls).toHaveLength(reads)
+  })
+
+  it('keeps a visible duplicate when the newer representative belongs to a hidden network', async () => {
+    const baseGet = vi.mocked(apiClient.get).getMockImplementation()!
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => url === '/api/user-events'
+      ? { data: { events: [
+        makeEvent({ id: 'hidden-copy', title: 'Shared planning', is_public: true, updated_at: '2026-06-10T12:00:00Z' }),
+        makeEvent({ id: 'visible-copy', title: 'Shared planning', is_public: true, source_type: 'google_oauth', source_id: 'calendar-1',
+          updated_at: '2026-06-09T12:00:00Z' }),
+      ] } } : baseGet(url))
+    render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    expect(screen.getByTitle('Shared planning')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Only Public' }))
+    expect(screen.getByTitle('Shared planning')).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Cycle Team Calendar filter'))
+    fireEvent.click(screen.getByTitle('Cycle Team Calendar filter'))
+    fireEvent.click(screen.getByTitle('Cycle Team Calendar filter'))
+    expect(screen.queryByTitle('Shared planning')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Cycle Secret Swarm filter'))
+    expect(screen.getByTitle('Shared planning')).toBeInTheDocument()
+  })
+
+  it('surfaces invalid ranges and preserves the draft after a failed save for retry', async () => {
+    vi.mocked(apiClient.post).mockRejectedValueOnce(new Error('Offline'))
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Event' }))
+    fireEvent.keyDown(cell(container, '2026-06-10', '10:00'), { key: 'Enter' })
+    await flushPage()
+    fireEvent.change(screen.getByLabelText('Event title'), { target: { value: 'Keep draft' } })
+    fireEvent.change(screen.getByLabelText('End Time (UTC)'), { target: { value: '09:00' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('End time must be after start time')
+    expect(apiClient.post).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('End Time (UTC)'), { target: { value: '11:00' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await flushPage()
+    expect(screen.getByRole('alert')).toHaveTextContent('Your draft has been kept')
+    expect(screen.getByLabelText('Event title')).toHaveValue('Keep draft')
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { event: makeEvent({ title: 'Keep draft' }) } })
+    const createButton = screen.getByRole('button', { name: 'Create' })
+    fireEvent.click(createButton)
+    fireEvent.click(createButton)
+    await flushPage()
+    expect(apiClient.post).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('dialog', { name: 'Create Event' })).not.toBeInTheDocument()
+  })
+
   it('styles Commons as an ordinary tool and still opens its panel', async () => {
     const openCommons = vi.fn()
     window.addEventListener('openCommonsPanel', openCommons)
@@ -191,6 +586,22 @@ describe('CoordinateEventsPage network filters', { timeout: 20000 }, () => {
     } finally {
       window.removeEventListener('openCommonsPanel', openCommons)
     }
+  })
+
+  it('exposes the existing calendar and toolbar controls as AI guidance targets', async () => {
+    const { container } = render(<MemoryRouter><CoordinateEventsPage /></MemoryRouter>)
+    await flushPage()
+    expect(container.querySelector('[data-ai-guide-target="networks"]')).toBeInTheDocument()
+    expect(container.querySelector('[data-ai-guide-target="import-events"]')).toBeInTheDocument()
+    expect(container.querySelector('[data-ai-guide-target="create-event"]')).toBeInTheDocument()
+    expect(container.querySelector('[data-ai-guide-target="event-calendar"]')).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Show networks'))
+    expect(container.querySelector('[data-ai-guide-target="network-list"]')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Team Calendar selected' }))
+    expect(container.querySelector('[data-ai-guide-target="publish-network-events"]')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Make Network Events Public' }))
+    expect(screen.getByRole('dialog', { name: 'Publish Events' })).toBeInTheDocument()
+    expect(apiClient.put).not.toHaveBeenCalled()
   })
 
   it('hides mobile calendar tools on header navigation and retains its filter settings', async () => {
@@ -430,6 +841,7 @@ describe('CoordinateEventsPage network filters', { timeout: 20000 }, () => {
           calendars: { id: 'cal-1', hash: 'publicHash', title: 'Subscribed planning', visibility: 'public' },
         }] } }
       }
+
       if (url === '/api/calendar-subscriptions/meetings') {
         return { data: { meetings: [{
           id: 'sub-meeting', calendar_id: 'cal-1', calendar_hash: 'publicHash',
@@ -452,6 +864,18 @@ describe('CoordinateEventsPage network filters', { timeout: 20000 }, () => {
     await flushPage()
     fireEvent.click(screen.getByTitle('Show subscribed'))
   }
+
+  it('applies subscribed-network visibility immediately in public-only mode', async () => {
+    await renderSubscriptions()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Only Public' }))
+    expect(screen.getByText('Subscribed meeting')).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Cycle Subscribed planning filter'))
+    fireEvent.click(screen.getByTitle('Cycle Subscribed planning filter'))
+    fireEvent.click(screen.getByTitle('Cycle Subscribed planning filter'))
+    expect(screen.queryByText('Subscribed meeting')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('Cycle Subscribed planning filter'))
+    expect(screen.getByText('Subscribed meeting')).toBeInTheDocument()
+  })
 
   it('shows subscription timing and removes the subscription and its grid meetings only after success', async () => {
     await renderSubscriptions()

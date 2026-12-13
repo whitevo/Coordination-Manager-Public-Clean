@@ -90,12 +90,14 @@ describe('Discord Routes', () => {
 
   afterEach(() => {
     vi.clearAllMocks()
+    vi.unstubAllEnvs()
   })
 
   // ─── GET /api/discord/integration ─────────────────────────
 
   describe('GET /integration', () => {
     it('returns the active Discord integration', async () => {
+      vi.stubEnv('DISCORD_CLIENT_ID', '123456789')
       const mockIntegration = {
         id: 'int-1',
         link_key: 'sc-abc123',
@@ -110,6 +112,7 @@ describe('Discord Routes', () => {
       expect(res.status).toBe(200)
       expect(res.body.integration).toBeDefined()
       expect(res.body.integration.discord_username).toBe('TestUser#1234')
+      expect(res.body.botInviteUrl).toContain('client_id=123456789')
     })
 
     it('returns null integration when none exists', async () => {
@@ -134,6 +137,7 @@ describe('Discord Routes', () => {
 
   describe('POST /generate-key', () => {
     it('deactivates existing integration and creates new one with link key', async () => {
+      vi.stubEnv('DISCORD_CLIENT_ID', '123456789')
       // Deactivate existing
       mockEq.mockReturnThis()
       // Insert new integration

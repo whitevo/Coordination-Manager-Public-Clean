@@ -3,8 +3,16 @@ import { supabaseAdmin } from '../supabaseClient.js'
 import { authMiddleware, AuthenticatedRequest, hasMfaAssurance, hasRole } from '../middleware/auth.js'
 import { sanitizeUUID, safeErrorMessage } from '../middleware/validation.js'
 import { getCaptchaStatus, setCaptchaOverride, getSignupTimestamps } from '../services/signup-rate-tracker.js'
+import { ValidationError } from '../middleware/error-handler.js'
 
 const router: ReturnType<typeof Router> = Router()
+export const oversightRoutes: ReturnType<typeof Router> = Router()
+
+function parseExcludeLocalhost(value: unknown): boolean {
+  if (value === undefined || value === 'false') return false
+  if (value === 'true') return true
+  throw new ValidationError('excludeLocalhost must be true or false')
+}
 
 // All admin routes require authentication
 router.use(authMiddleware)
@@ -380,11 +388,9 @@ router.post('/oversight/captcha', async (req: AuthenticatedRequest, res: Respons
 
 // ─── GET /api/admin/oversight/health-signals — Platform activity stats ─
 
-router.get('/oversight/health-signals', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-  if (!requireAdmin(req, res)) return
-
+oversightRoutes.get('/health-signals', async (req, res: Response, next: NextFunction) => {
   try {
-    const excludeLocalhost = String(req.query.excludeLocalhost || '').toLowerCase() === 'true'
+    const excludeLocalhost = parseExcludeLocalhost(req.query.excludeLocalhost)
     const now = new Date()
     const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000)
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)
@@ -469,16 +475,27 @@ router.get('/oversight/health-signals', async (req: AuthenticatedRequest, res: R
       deletions7dQuery,
       deletions30dQuery,
       // Announcements
-      supabaseAdmin.from('announcements').select('id', { count: 'exact', head: true }),
-      supabaseAdmin.from('announcements').select('id', { count: 'exact', head: true }).gte('created_at', oneDayAgo.toISOString()),
-      supabaseAdmin.from('announcements').select('id', { count: 'exact', head: true }).gte('created_at', sevenDaysAgo.toISOString()),
-      supabaseAdmin.from('announcements').select('id', { count: 'exact', head: true }).gte('created_at', thirtyDaysAgo.toISOString()),
+      supabaseAdmin.from('announcement_schedules').select('id', { count: 'exact', head: true }).in('status', ['sent', 'partially_sent']).not('sent_at', 'is', null),
+      supabaseAdmin.from('announcement_schedules').select('id', { count: 'exact', head: true }).in('status', ['sent', 'partially_sent']).gte('sent_at', oneDayAgo.toISOString()),
+      supabaseAdmin.from('announcement_schedules').select('id', { count: 'exact', head: true }).in('status', ['sent', 'partially_sent']).gte('sent_at', sevenDaysAgo.toISOString()),
+      supabaseAdmin.from('announcement_schedules').select('id', { count: 'exact', head: true }).in('status', ['sent', 'partially_sent']).gte('sent_at', thirtyDaysAgo.toISOString()),
       // Feedback
       supabaseAdmin.from('feedback').select('id', { count: 'exact', head: true }),
       supabaseAdmin.from('feedback').select('id', { count: 'exact', head: true }).gte('created_at', oneDayAgo.toISOString()),
       supabaseAdmin.from('feedback').select('id', { count: 'exact', head: true }).gte('created_at', sevenDaysAgo.toISOString()),
       supabaseAdmin.from('feedback').select('id', { count: 'exact', head: true }).gte('created_at', thirtyDaysAgo.toISOString()),
     ])
+
+    const queryError = [
+      calendarsTotal, calendars24h, calendars7d, calendars30d,
+      meetingsTotal, meetings24h, meetings7d, meetings30d,
+      availTotal, avail24h, avail7d, avail30d,
+      usersTotal, users24h, users7d, users30d,
+      deletionsTotal, deletions24h, deletions7d, deletions30d,
+      announcementsTotal, announcements24h, announcements7d, announcements30d,
+      feedbackTotal, feedback24h, feedback7d, feedback30d,
+    ].find(result => result.error)?.error
+    if (queryError) throw queryError
 
     res.json({
       calendars: {
@@ -531,55 +548,57 @@ router.get('/oversight/health-signals', async (req: AuthenticatedRequest, res: R
 
 // ─── GET /api/admin/oversight/interaction-timeseries — Daily interaction counts ─
 
-router.get('/oversight/interaction-timeseries', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-  if (!requireAdmin(req, res)) return
-
+oversightRoutes.get('/interaction-timeseries', async (req, res: Response, next: NextFunction) => {
   try {
-    const days = Math.min(90, Math.max(7, parseInt(req.query.days as string) || 30))
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
-    const excludeLocalhost = String(req.query.excludeLocalhost || '').toLowerCase() === 'true'
-
-    const usersQuery = supabaseAdmin.from('users').select('created_at').gte('created_at', since)
-    const deletionsQuery = supabaseAdmin.from('account_deletion_events').select('deleted_at').gte('deleted_at', since)
-
-    if (excludeLocalhost) {
-      usersQuery.neq('signup_source', 'localhost')
-      deletionsQuery.neq('signup_source', 'localhost')
+    const requestedDays = req.query.days === undefined ? 30 : Number(req.query.days)
+    if (typeof req.query.days !== 'undefined' && typeof req.query.days !== 'string'
+      || !Number.isInteger(requestedDays) || requestedDays < 1 || requestedDays > 90) {
+      throw new ValidationError('days must be an integer between 1 and 90')
     }
+    const days = Math.max(7, requestedDays)
+    const today = new Date()
+    const since = new Date(today.getTime() - (days - 1) * 24 * 60 * 60 * 1000)
+    since.setUTCHours(0, 0, 0, 0)
+    const excludeLocalhost = parseExcludeLocalhost(req.query.excludeLocalhost)
 
-    // Fetch raw created_at timestamps for each entity type in parallel
-    const [calendarsRes, meetingsRes, availRes, usersRes, announcementsRes, feedbackRes, deletionsRes] = await Promise.all([
-      supabaseAdmin.from('calendars').select('created_at').gte('created_at', since),
-      supabaseAdmin.from('meetings').select('created_at').gte('created_at', since),
-      supabaseAdmin.from('availability').select('created_at').gte('created_at', since),
-      usersQuery,
-      supabaseAdmin.from('announcements').select('created_at').gte('created_at', since),
-      supabaseAdmin.from('feedback').select('created_at').gte('created_at', since),
-      deletionsQuery,
-    ])
-
-    // Build date -> count maps for each category
-    const buildDailyCounts = (rows: { created_at: string }[] | null): Record<string, number> => {
+    const buildDailyCounts = async (table: string, timestamp = 'created_at'): Promise<Record<string, number>> => {
       const counts: Record<string, number> = {}
-      for (const row of rows || []) {
-        const day = (row.created_at || '').slice(0, 10)
-        if (day) counts[day] = (counts[day] || 0) + 1
+      // Supabase caps row responses; page through every record in the window.
+      const pageSize = 1000
+      for (let offset = 0; ; offset += pageSize) {
+        let query = supabaseAdmin.from(table).select(timestamp)
+          .gte(timestamp, since.toISOString()).lte(timestamp, today.toISOString())
+          .order(timestamp).order('id').range(offset, offset + pageSize - 1)
+        if (excludeLocalhost && (table === 'users' || table === 'account_deletion_events')) {
+          query = query.neq('signup_source', 'localhost')
+        }
+        if (table === 'announcement_schedules') {
+          query = query.in('status', ['sent', 'partially_sent'])
+        }
+        const { data, error } = await query.returns<Record<string, unknown>[]>()
+        if (error) throw error
+        for (const row of data || []) {
+          const value: unknown = row[timestamp]
+          if (typeof value !== 'string') throw new Error(`Invalid ${timestamp} in oversight data`)
+          const day = new Date(value).toISOString().slice(0, 10)
+          counts[day] = (counts[day] || 0) + 1
+        }
+        if (!data || data.length < pageSize) break
       }
       return counts
     }
 
-    const calCounts = buildDailyCounts(calendarsRes.data)
-    const meetCounts = buildDailyCounts(meetingsRes.data)
-    const availCounts = buildDailyCounts(availRes.data)
-    const userCounts = buildDailyCounts(usersRes.data)
-    const annCounts = buildDailyCounts(announcementsRes.data)
-    const fbCounts = buildDailyCounts(feedbackRes.data)
-    const deletionCounts = buildDailyCounts(
-      (deletionsRes.data || []).map((row: { deleted_at: string }) => ({ created_at: row.deleted_at }))
-    )
+    const [calCounts, meetCounts, availCounts, userCounts, annCounts, fbCounts, deletionCounts] = await Promise.all([
+      buildDailyCounts('calendars'),
+      buildDailyCounts('meetings'),
+      buildDailyCounts('availability'),
+      buildDailyCounts('users'),
+      buildDailyCounts('announcement_schedules', 'sent_at'),
+      buildDailyCounts('feedback'),
+      buildDailyCounts('account_deletion_events', 'deleted_at'),
+    ])
 
     // Build ordered array of daily data points
-    const today = new Date()
     const series: {
       date: string
       calendars: number
@@ -611,5 +630,7 @@ router.get('/oversight/interaction-timeseries', async (req: AuthenticatedRequest
     next(err)
   }
 })
+
+router.use('/oversight', oversightRoutes)
 
 export default router

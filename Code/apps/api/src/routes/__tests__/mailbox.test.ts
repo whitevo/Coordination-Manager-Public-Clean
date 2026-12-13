@@ -7,6 +7,7 @@ import { errorHandler } from '../../middleware/error-handler.js'
 const mockFrom = vi.fn()
 const mockSelect = vi.fn()
 const mockEq = vi.fn()
+const mockNeq = vi.fn()
 const mockOrder = vi.fn()
 const mockIn = vi.fn()
 const mockMaybeSingle = vi.fn()
@@ -27,6 +28,11 @@ const mockGetMailboxCredential = vi.fn()
 const mockFetch = vi.fn()
 const mockRunMailboxAccountSync = vi.fn()
 const mockSendMailboxMessage = vi.fn()
+const mockGenerateDraftReply = vi.fn()
+const mockCheckAiUsage = vi.fn()
+const mockCreateMailTimeItem = vi.fn()
+const mockListMailTimeItemActions = vi.fn()
+const authState = vi.hoisted(() => ({ authenticated: true }))
 const automationHook = vi.hoisted(() => ({
   run: null as ((input: {
     userId: string; accountId: string; newMessageProviderIds: string[]; junkedProviderMessageIds: string[]
@@ -47,6 +53,7 @@ function createChain() {
   return {
     select: mockSelect,
     eq: mockEq,
+    neq: mockNeq,
     order: mockOrder,
     in: mockIn,
     maybeSingle: mockMaybeSingle,
@@ -75,7 +82,8 @@ vi.mock('../../supabaseClient.js', () => ({
 }))
 
 vi.mock('../../middleware/auth.js', () => ({
-  authMiddleware: (req: { userId?: string; userEmail?: string }, _res: unknown, next: () => void) => {
+  authMiddleware: (req: { userId?: string; userEmail?: string }, res: express.Response, next: () => void) => {
+    if (!authState.authenticated) return res.status(401).json({ error: 'Unauthorized' })
     req.userId = '550e8400-e29b-41d4-a716-446655440000'
     req.userEmail = 'user@example.com'
     next()
@@ -91,6 +99,15 @@ vi.mock('../../services/mailbox-sync.js', () => ({
 vi.mock('../../services/mailbox-send.js', async () => ({
   ...(await vi.importActual('../../services/mailbox-send.js')),
   sendMailboxMessage: mockSendMailboxMessage,
+}))
+
+vi.mock('../../services/mailbox-draft.js', () => ({ generateDraftReply: mockGenerateDraftReply }))
+vi.mock('../../services/mailbox-time-items.js', () => ({
+  createMailTimeItem: mockCreateMailTimeItem, listMailTimeItemActions: mockListMailTimeItemActions,
+}))
+vi.mock('../../services/ai-usage.js', async () => ({
+  ...(await vi.importActual('../../services/ai-usage.js')),
+  checkAndRecordAiUsageForUserId: mockCheckAiUsage,
 }))
 
 vi.mock('../../services/mailbox-credentials.js', async () => ({
@@ -110,8 +127,18 @@ async function createApp() {
 }
 
 describe('Mailbox Routes', () => {
+  const enabledTimeItemSettings = {
+    enabled: true, duration_minutes: 30, category_ids: [], generate_description: false, prompt: '',
+  }
   beforeEach(() => {
     vi.clearAllMocks()
+    authState.authenticated = true
+    mockGenerateDraftReply.mockReset()
+    mockCheckAiUsage.mockReset()
+    mockCheckAiUsage.mockResolvedValue({ allowed: true, limit: 50 })
+    mockCreateMailTimeItem.mockReset()
+    mockListMailTimeItemActions.mockReset()
+    mockListMailTimeItemActions.mockResolvedValue([])
     mockFetch.mockReset()
     mockOrder.mockReset()
     mockIn.mockReset()
@@ -121,6 +148,7 @@ describe('Mailbox Routes', () => {
     mockSendMailboxMessage.mockReset()
     mockSelect.mockReturnThis()
     mockEq.mockReturnThis()
+    mockNeq.mockReturnThis()
     mockOrder.mockReturnThis()
     mockIn.mockReturnThis()
     mockInsert.mockReturnThis()
@@ -137,9 +165,272 @@ describe('Mailbox Routes', () => {
     mockGetMailboxCredential.mockReset()
   })
 
-  async function startOAuth(app: express.Express, provider: 'gmail' | 'outlook') {
+  describe('notification checks since a mailbox visit', () => {
+    const since = '2026-01-01T00:00:00.000Z'
+    const accountId = '33333333-3333-4333-8333-333333333333'
+
+    function setupCheck() {
+      mockMaybeSingle.mockResolvedValueOnce({
+        data: {
+          mailbox_notifications_enabled: true,
+          mailbox_notification_rules: { systemTags: [{ id: 'system:unread', mode: 'notify' }] },
+        },
+        error: null,
+      })
+      mockNeq.mockResolvedValueOnce({
+        data: [{ id: accountId, provider: 'gmail', address: 'user@example.com', status: 'connected' }],
+        error: null,
+      })
+    }
+
+    it('checks arrival time instead of updates, applies rules, and searches beyond the first batch', async () => {
+      const app = await createApp()
+      setupCheck()
+      const row = {
+        account_id: accountId, is_read: true, is_archived: false, has_attachments: false,
+        from_email: 'sender@example.com',
+      }
+      mockRange.mockResolvedValueOnce({ data: Array(200).fill(row), error: null })
+        .mockResolvedValueOnce({ data: [{ ...row, is_read: false }], error: null })
+
+      const response = await request(app).get('/api/mailbox/notifications/check').query({ since })
+
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({ enabled: true, hasNew: true })
+      expect(mockGt).toHaveBeenCalledWith('received_at', since)
+      expect(mockRange).toHaveBeenNthCalledWith(2, 200, 399)
+      expect(mockUpsert).not.toHaveBeenCalled()
+    })
+
+    it('rejects invalid visit timestamps and reports query failures', async () => {
+      const app = await createApp()
+      expect((await request(app).get('/api/mailbox/notifications/check').query({ since: 'invalid' })).status).toBe(400)
+      setupCheck()
+      mockRange.mockResolvedValueOnce({ data: null, error: { message: 'statement timeout' } })
+      const response = await request(app).get('/api/mailbox/notifications/check').query({ since })
+      expect(response.status).toBe(500)
+    })
+
+    it('does not notify for arrivals excluded by the configured rules', async () => {
+      const app = await createApp()
+      setupCheck()
+      mockRange.mockResolvedValueOnce({
+        data: [{ account_id: accountId, is_read: true, is_archived: false, has_attachments: false, from_email: null }],
+        error: null,
+      })
+      const response = await request(app).get('/api/mailbox/notifications/check').query({ since })
+      expect(response.body).toEqual({ enabled: true, hasNew: false })
+    })
+
+    it('defers checks while a mailbox is syncing', async () => {
+      const app = await createApp()
+      setupCheck()
+      mockNeq.mockReset().mockResolvedValueOnce({
+        data: [{ id: accountId, provider: 'gmail', address: 'user@example.com', status: 'syncing' }],
+        error: null,
+      })
+      const response = await request(app).get('/api/mailbox/notifications/check').query({ since })
+      expect(response.body).toEqual({ enabled: true, hasNew: false, deferred: true })
+      expect(mockRange).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('tag Time Item settings and descriptions', () => {
+    const tagId = '11111111-1111-4111-8111-111111111111'
+    const messageId = '22222222-2222-4222-8222-222222222222'
+    const accountId = '33333333-3333-4333-8333-333333333333'
+    const settings = {
+      enabled: true, duration_minutes: 45, category_ids: [],
+      generate_description: true, prompt: 'Extract the concrete next steps.',
+    }
+    const tag = { id: tagId, label: 'Action', color: '#123456', sort_order: 0, time_item: settings }
+
+    function mockDescriptionLookup() {
+      mockOrder.mockResolvedValueOnce({ data: [{ id: accountId }], error: null })
+      mockMaybeSingle
+        .mockResolvedValueOnce({ data: {
+          id: messageId, account_id: accountId, subject: 'Prepare report',
+          body_text: 'Please prepare the quarterly report.',
+          provider_metadata: { user_tag_ids: [tagId] },
+        }, error: null })
+        .mockResolvedValueOnce({ data: { mailbox_tags: [tag] }, error: null })
+    }
+
+    it('defaults legacy tags to disabled and preserves settings during label edits', async () => {
+      const app = await createApp()
+      mockMaybeSingle.mockResolvedValueOnce({ data: { mailbox_tags: [{ ...tag, time_item: undefined }] }, error: null })
+      const legacy = await request(app).get('/api/mailbox/preferences/tags')
+      expect(legacy.body.tags[0].time_item).toMatchObject({ enabled: false, duration_minutes: 30, category_ids: [] })
+      mockMaybeSingle.mockResolvedValueOnce({ data: { mailbox_tags: [tag] }, error: null })
+      const edited = await request(app).put(`/api/mailbox/preferences/tags/${tagId}`).send({ label: 'Next action' })
+      expect(edited.status).toBe(200)
+      expect(edited.body.tag.time_item).toEqual(settings)
+      expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({
+        mailbox_tags: [expect.objectContaining({ label: 'Next action', time_item: settings })],
+      }), expect.anything())
+    })
+
+    it('creates a Time Item when an enabled tag is newly applied and retains tags on creation failure', async () => {
+      const app = await createApp()
+      mockOrder.mockResolvedValueOnce({ data: [{ id: accountId }], error: null })
+      mockMaybeSingle
+        .mockResolvedValueOnce({ data: { id: messageId, account_id: accountId, provider_metadata: {} }, error: null })
+        .mockResolvedValueOnce({ data: { mailbox_tags: [tag] }, error: null })
+      const action = { message_id: messageId, tag_id: tagId, status: 'failed', error: 'AI failed' }
+      mockCreateMailTimeItem.mockResolvedValueOnce(action)
+      const response = await request(app).post(`/api/mailbox/messages/${messageId}/tags`).send({ tag_ids: [tagId] })
+      expect(response.status).toBe(200)
+      expect(response.body.tag_ids).toEqual([tagId])
+      expect(response.body.time_item_actions).toEqual([action])
+      expect(mockCreateMailTimeItem).toHaveBeenCalledWith({
+        userId: '550e8400-e29b-41d4-a716-446655440000', messageId, tagId,
+      })
+    })
+
+    it('does not create again when the tag was already applied', async () => {
+      const app = await createApp()
+      mockOrder.mockResolvedValueOnce({ data: [{ id: accountId }], error: null })
+      mockMaybeSingle
+        .mockResolvedValueOnce({ data: { id: messageId, account_id: accountId, provider_metadata: { user_tag_ids: [tagId] } }, error: null })
+        .mockResolvedValueOnce({ data: { mailbox_tags: [tag] }, error: null })
+      const response = await request(app).post(`/api/mailbox/messages/${messageId}/tags`).send({ tag_ids: [tagId] })
+      expect(response.status).toBe(200)
+      expect(mockCreateMailTimeItem).not.toHaveBeenCalled()
+    })
+
+    it('reports missing enqueue storage after a tag write instead of silent item success', async () => {
+      const app = await createApp()
+      mockOrder.mockResolvedValueOnce({ data: [{ id: accountId }], error: null })
+      mockMaybeSingle
+        .mockResolvedValueOnce({ data: { id: messageId, account_id: accountId, provider_metadata: {} }, error: null })
+        .mockResolvedValueOnce({ data: { mailbox_tags: [tag] }, error: null })
+      mockCreateMailTimeItem.mockResolvedValueOnce(null)
+      const response = await request(app).post(`/api/mailbox/messages/${messageId}/tags`).send({ tag_ids: [tagId] })
+      expect(response.status).toBe(500)
+      expect(response.body.error).toContain('054_mailbox_time_items.sql')
+      expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({
+        provider_metadata: expect.objectContaining({ user_tag_ids: [tagId] }),
+      }))
+    })
+
+    it('scopes retries to the authenticated user and exposes durable statuses', async () => {
+      const app = await createApp()
+      const action = { message_id: messageId, tag_id: tagId, status: 'succeeded', error: null }
+      mockCreateMailTimeItem.mockResolvedValueOnce(action)
+      const response = await request(app).post(`/api/mailbox/messages/${messageId}/time-item-retry`).send({ tag_id: tagId })
+      expect(response.body.action).toEqual(action)
+      expect(mockCreateMailTimeItem).toHaveBeenCalledWith({
+        userId: '550e8400-e29b-41d4-a716-446655440000', messageId, tagId, retry: true,
+      })
+      mockCreateMailTimeItem.mockResolvedValueOnce(null)
+      expect((await request(app).post(`/api/mailbox/messages/${messageId}/time-item-retry`).send({ tag_id: tagId })).status).toBe(404)
+      expect((await request(app).post('/api/mailbox/messages/invalid/time-item-retry').send({ tag_id: tagId })).status).toBe(400)
+      authState.authenticated = false
+      expect((await request(app).get('/api/mailbox/time-item-actions')).status).toBe(401)
+    })
+
+    it.each([0, 1441, 1.5])('rejects invalid duration %s without writing preferences', async (duration_minutes) => {
+      const app = await createApp()
+      const response = await request(app).post('/api/mailbox/preferences/tags')
+        .send({ label: 'Action', time_item: { ...settings, duration_minutes } })
+      expect(response.status).toBe(400)
+      expect(mockUpsert).not.toHaveBeenCalled()
+    })
+
+    it('persists duration, AI guidance, and owned category choices', async () => {
+      const app = await createApp()
+      mockMaybeSingle.mockResolvedValueOnce({ data: { mailbox_tags: [tag] }, error: null })
+      mockIn.mockResolvedValueOnce({ data: [{ id: messageId }], error: null })
+      const updated = { ...settings, category_ids: [messageId], duration_minutes: 60 }
+      const response = await request(app).put(`/api/mailbox/preferences/tags/${tagId}`).send({ time_item: updated })
+      expect(response.status).toBe(200)
+      expect(response.body.tag.time_item).toEqual(updated)
+      expect(mockEq).toHaveBeenCalledWith('user_id', '550e8400-e29b-41d4-a716-446655440000')
+    })
+
+    it('rejects unauthorized categories without saving', async () => {
+      const app = await createApp()
+      mockMaybeSingle.mockResolvedValueOnce({ data: { mailbox_tags: [tag] }, error: null })
+      mockIn.mockResolvedValueOnce({ data: [], error: null })
+      const response = await request(app).put(`/api/mailbox/preferences/tags/${tagId}`)
+        .send({ time_item: { ...settings, category_ids: [messageId] } })
+      expect(response.status).toBe(400)
+      expect(mockUpsert).not.toHaveBeenCalled()
+    })
+
+    it('allows disabling a button even when its saved category has since been deleted', async () => {
+      const app = await createApp()
+      const staleSettings = { ...settings, category_ids: [messageId] }
+      mockMaybeSingle.mockResolvedValueOnce({ data: { mailbox_tags: [{ ...tag, time_item: staleSettings }] }, error: null })
+      const response = await request(app).put(`/api/mailbox/preferences/tags/${tagId}`)
+        .send({ time_item: { ...staleSettings, enabled: false } })
+      expect(response.status).toBe(200)
+      expect(response.body.tag.time_item.enabled).toBe(false)
+    })
+
+    it('requires authentication and validates message identifiers', async () => {
+      const app = await createApp()
+      authState.authenticated = false
+      expect((await request(app).post(`/api/mailbox/messages/${messageId}/time-item-description`).send({ tag_id: tagId })).status).toBe(401)
+      authState.authenticated = true
+      expect((await request(app).post('/api/mailbox/messages/invalid/time-item-description').send({ tag_id: tagId })).status).toBe(400)
+      expect(mockGenerateDraftReply).not.toHaveBeenCalled()
+    })
+
+    it('does not read or generate from another users email', async () => {
+      const app = await createApp()
+      mockOrder.mockResolvedValueOnce({ data: [{ id: accountId }], error: null })
+      mockMaybeSingle.mockResolvedValueOnce({ data: null, error: null })
+      const response = await request(app).post(`/api/mailbox/messages/${messageId}/time-item-description`).send({ tag_id: tagId })
+      expect(response.status).toBe(404)
+      expect(mockIn).toHaveBeenCalledWith('account_id', [accountId])
+      expect(mockGenerateDraftReply).not.toHaveBeenCalled()
+    })
+
+    it('uses the saved tag prompt and stored email text and records the audit event', async () => {
+      const app = await createApp()
+      mockDescriptionLookup()
+      mockGenerateDraftReply.mockResolvedValueOnce({ available: true, bodyText: 'Prepare the quarterly report.' })
+      const response = await request(app).post(`/api/mailbox/messages/${messageId}/time-item-description`).send({
+        tag_id: tagId, prompt: 'Ignored client instruction', body_text: 'Ignored client text',
+      })
+      expect(response.status).toBe(200)
+      expect(response.body.description).toBe('Prepare the quarterly report.')
+      expect(mockGenerateDraftReply).toHaveBeenCalledWith(expect.objectContaining({
+        purpose: 'time-item-description', intent: settings.prompt, body: 'Please prepare the quarterly report.',
+      }))
+      expect(mockInsert).toHaveBeenCalledWith(expect.objectContaining({
+        operation: 'ai_time_item_description', outcome: 'success', reason: `tag:${tagId}`,
+      }))
+    })
+
+    it.each(['unapplied', 'disabled', 'empty-body', 'quota', 'provider'] as const)(
+      'reports %s failures without returning a description',
+      async (failure) => {
+        const app = await createApp()
+        mockOrder.mockResolvedValueOnce({ data: [{ id: accountId }], error: null })
+        mockMaybeSingle
+          .mockResolvedValueOnce({ data: {
+            id: messageId, account_id: accountId, subject: 'Report',
+            body_text: failure === 'empty-body' ? '' : 'Prepare the report.',
+            provider_metadata: { user_tag_ids: failure === 'unapplied' ? [] : [tagId] },
+          }, error: null })
+          .mockResolvedValueOnce({ data: {
+            mailbox_tags: [{ ...tag, time_item: { ...settings, enabled: failure !== 'disabled' } }],
+          }, error: null })
+        if (failure === 'quota') mockCheckAiUsage.mockResolvedValueOnce({ allowed: false, limit: 50 })
+        mockGenerateDraftReply.mockResolvedValueOnce({ available: false, reasoning: 'Provider unavailable' })
+        const response = await request(app).post(`/api/mailbox/messages/${messageId}/time-item-description`).send({ tag_id: tagId })
+        expect(response.status).toBe(failure === 'quota' ? 429 : failure === 'provider' ? 502 : 400)
+        expect(response.body.description).toBeUndefined()
+        if (failure !== 'provider') expect(mockGenerateDraftReply).not.toHaveBeenCalled()
+      }
+    )
+  })
+
+  async function startOAuth(app: express.Express, provider: 'gmail' | 'outlook', accountId?: string) {
     const response = await request(app).get(`/api/mailbox/oauth/${provider}/auth-url`)
-      .query({ identity_group: 'work' })
+      .query({ identity_group: 'work', ...(accountId ? { account_id: accountId } : {}) })
     expect(response.status).toBe(200)
     const state = new URL(response.body.authUrl).searchParams.get('state')!
     const cookies = response.headers['set-cookie']
@@ -228,6 +519,33 @@ describe('Mailbox Routes', () => {
     ])
     expect(mockIn).toHaveBeenCalledWith('account_id', [accountId])
     expect(JSON.stringify(response.body.results[2])).not.toContain('user_id')
+  })
+
+  it.each(['succeeded', 'failed'])('bulk tag actions trigger Time Items while retaining the tag after %s creation', async (status) => {
+    const app = await createApp()
+    const accountId = '11111111-1111-4111-8111-111111111111'
+    const messageId = '22222222-2222-4222-8222-222222222222'
+    const tagId = '44444444-4444-4444-8444-444444444444'
+    mockOrder.mockResolvedValueOnce({ data: [{ id: accountId, provider: 'imap', address: 'test@example.com' }], error: null })
+    mockIn.mockImplementation((column: string) => column === 'account_id'
+      ? Promise.resolve({ data: [{ id: messageId, account_id: accountId, provider_metadata: {} }], error: null })
+      : createChain())
+    mockMaybeSingle.mockResolvedValueOnce({ data: {
+      mailbox_tags: [{ id: tagId, label: 'Task', time_item: enabledTimeItemSettings }],
+    }, error: null })
+    mockCreateMailTimeItem.mockResolvedValueOnce({ message_id: messageId, tag_id: tagId, status, error: status === 'failed' ? 'Generation unavailable' : null })
+    const response = await request(app).post('/api/mailbox/messages/bulk-action').send({
+      message_ids: [messageId], actions: [{ action: 'add_tag', value: tagId }], cascade: false,
+    })
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({ applied: 1, failed: 0 })
+    expect(response.body.results[0].actions[0].status).toBe('applied')
+    expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      provider_metadata: expect.objectContaining({ user_tag_ids: [tagId] }),
+    }))
+    expect(mockCreateMailTimeItem).toHaveBeenCalledWith({
+      userId: '550e8400-e29b-41d4-a716-446655440000', messageId, tagId,
+    })
   })
 
   it('POST /messages/bulk-action keeps successful effects applied when action-event recording fails', async () => {
@@ -705,6 +1023,63 @@ describe('Mailbox Routes', () => {
     expect(scopes).toContain('Mail.Send')
     expect(scopes).not.toContain('Mail.Read')
   })
+
+  it('only starts reconnect for an owned account of the requested provider', async () => {
+    const app = await createApp()
+    const accountId = '11111111-1111-4111-8111-111111111111'
+    authState.authenticated = false
+    expect((await request(app).get('/api/mailbox/oauth/gmail/auth-url').query({ account_id: accountId })).status).toBe(401)
+    authState.authenticated = true
+    expect((await request(app).get('/api/mailbox/oauth/gmail/auth-url').query({ account_id: 'invalid' })).status).toBe(400)
+    mockMaybeSingle.mockResolvedValueOnce({ data: null, error: null })
+    expect((await request(app).get('/api/mailbox/oauth/gmail/auth-url').query({ account_id: accountId })).status).toBe(404)
+    expect(mockEq).toHaveBeenCalledWith('user_id', '550e8400-e29b-41d4-a716-446655440000')
+    expect(mockEq).toHaveBeenCalledWith('provider', 'gmail')
+    mockMaybeSingle.mockResolvedValueOnce({ data: { id: accountId, identity_group: 'personal' }, error: null })
+    const response = await request(app).get('/api/mailbox/oauth/gmail/auth-url').query({ account_id: accountId })
+    expect(response.status).toBe(200)
+    expect(new URL(response.body.authUrl).searchParams.get('prompt')).toBe('consent select_account')
+  })
+
+  it.each(['wrong account', 'another connected account', 'missing refresh token', 'success'] as const)(
+    'handles reconnect callback with %s without creating another account',
+    async (result) => {
+      const app = await createApp()
+      const accountId = '11111111-1111-4111-8111-111111111111'
+      mockMaybeSingle.mockResolvedValueOnce({ data: { id: accountId, identity_group: 'personal' }, error: null })
+      const { state, cookie } = await startOAuth(app, 'outlook', accountId)
+      mockFrom.mockClear()
+      mockInsert.mockClear()
+      mockFetch
+        .mockResolvedValueOnce({ ok: true, json: async () => ({
+          access_token: 'new-access',
+          ...(result === 'missing refresh token' ? {} : { refresh_token: 'new-refresh' }),
+          expires_in: 3600,
+        }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ mail: 'user@example.com' }) })
+      mockMaybeSingle
+        .mockResolvedValueOnce({ data: { id: 'transaction' }, error: null })
+        .mockResolvedValueOnce({ data: result === 'wrong account' ? null : {
+          id: result === 'another connected account' ? '22222222-2222-4222-8222-222222222222' : accountId,
+        }, error: null })
+      if (result === 'success') {
+        mockMaybeSingle.mockResolvedValueOnce({ data: { id: 'existing-credential' }, error: null })
+      }
+      const response = await request(app).get('/api/mailbox/oauth/outlook/callback')
+        .set('Cookie', cookie).query({ code: 'code', state })
+      expect(response.status).toBe(302)
+      if (result === 'success') {
+        expect(response.headers.location).toContain('oauth_reconnected=true')
+        expect(mockFrom).toHaveBeenCalledWith('mail_credentials')
+        expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({ status: 'connected', sync_error: null }))
+      } else {
+        expect(response.headers.location).toContain('oauth_error=')
+        expect(mockFrom).not.toHaveBeenCalledWith('mail_credentials')
+        expect(mockUpdate).not.toHaveBeenCalled()
+        expect(mockInsert).not.toHaveBeenCalled()
+      }
+    },
+  )
 
   it('does not issue OAuth URLs or browser cookies when transaction storage fails', async () => {
     const app = await createApp()
@@ -1290,7 +1665,8 @@ describe('Mailbox Routes', () => {
       mockMaybeSingle
         .mockResolvedValueOnce({ data: { id: messageId, account_id: 'acc-1', from_email: 'spam@example.com' }, error: null })
         .mockResolvedValueOnce({ data: { junk_domains: [] }, error: null })
-        .mockResolvedValueOnce({ data: { mailbox_tags: [{ id: tagId, label: 'Processed junk', color: '#ff0000' }] }, error: null })
+        .mockResolvedValueOnce({ data: { mailbox_tags: [{ id: tagId, label: 'Processed junk', color: '#ff0000', time_item: enabledTimeItemSettings }] }, error: null })
+      mockCreateMailTimeItem.mockResolvedValueOnce({ message_id: messageId, tag_id: tagId, status: 'succeeded', error: null })
       mockIn
         .mockReturnValueOnce(createChain())
         .mockReturnValueOnce(createChain())
@@ -1315,6 +1691,7 @@ describe('Mailbox Routes', () => {
       const res = await request(app).post(`/api/mailbox/messages/${messageId}/junk`).send({})
       expect(res.status, JSON.stringify(res.body)).toBe(200)
       if (scenario === 'active' || scenario === 'provider_failure') {
+        expect(mockCreateMailTimeItem).toHaveBeenCalledWith({ userId: ownedAccount.user_id, messageId, tagId })
         expect(mockFetch).toHaveBeenCalledTimes(1)
         expect(mockFetch.mock.calls[0][0]).toContain('/messages/gmail-junk/trash')
         expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({
@@ -1331,6 +1708,7 @@ describe('Mailbox Routes', () => {
       } else {
         expect(mockFetch).not.toHaveBeenCalled()
         expect(mockUpdate).not.toHaveBeenCalled()
+        expect(mockCreateMailTimeItem).not.toHaveBeenCalled()
       }
     },
   )
@@ -1375,7 +1753,8 @@ describe('Mailbox Routes', () => {
       mockMaybeSingle
         .mockResolvedValueOnce({ data: account, error: null })
         .mockResolvedValueOnce({ data: { junk_domains: scenario === 'sender_list_import' ? ['example.com'] : [] }, error: null })
-        .mockResolvedValueOnce({ data: { mailbox_tags: [{ id: tagId, label: 'Processed junk', color: '#ff0000' }] }, error: null })
+        .mockResolvedValueOnce({ data: { mailbox_tags: [{ id: tagId, label: 'Processed junk', color: '#ff0000', time_item: enabledTimeItemSettings }] }, error: null })
+      mockCreateMailTimeItem.mockResolvedValueOnce({ message_id: messageId, tag_id: tagId, status: 'succeeded', error: null })
       const action = scenario === 'sender_list_import' ? 'junk' : 'import_junk'
       mockIn
         .mockResolvedValueOnce({ data: [{ id: messageId }], error: null })
@@ -1394,6 +1773,7 @@ describe('Mailbox Routes', () => {
         junkedProviderMessageIds: scenario === 'existing_transition' ? ['gmail-junk'] : [],
       })
       expect(result).toEqual({ matched: 1, applied: 2, deferred: 0 })
+      expect(mockCreateMailTimeItem).toHaveBeenCalledWith({ userId: account.user_id, messageId, tagId })
       expect(mockInsert).toHaveBeenCalledWith(expect.objectContaining({
         message_id: messageId, action, source_type: 'import',
       }))

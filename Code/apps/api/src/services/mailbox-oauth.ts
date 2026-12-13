@@ -20,6 +20,7 @@ interface SignedStatePayload {
   userId: string
   provider: MailboxOAuthProvider
   identityGroup: string
+  reconnectAccountId?: string
   transactionId: string
   expiresAt: number
 }
@@ -41,7 +42,7 @@ export function readMailboxOAuthCookie(header: string | undefined, provider: Mai
 }
 
 export async function createMailboxOAuthTransaction(
-  payload: Pick<SignedStatePayload, 'userId' | 'provider' | 'identityGroup'>,
+  payload: Pick<SignedStatePayload, 'userId' | 'provider' | 'identityGroup' | 'reconnectAccountId'>,
 ): Promise<{ state: string; browserToken: string }> {
   const now = Date.now()
   const browserToken = randomBytes(32).toString('hex')
@@ -204,6 +205,8 @@ export function verifyMailboxOAuthState(state: string): SignedStatePayload | nul
       typeof value.userId !== 'string' || !value.userId ||
       (value.provider !== 'gmail' && value.provider !== 'outlook') ||
       typeof value.identityGroup !== 'string' || !value.identityGroup ||
+      (value.reconnectAccountId !== undefined &&
+        (typeof value.reconnectAccountId !== 'string' || !/^[a-f0-9-]{36}$/i.test(value.reconnectAccountId))) ||
       typeof value.transactionId !== 'string' || !/^[a-f0-9-]{36}$/.test(value.transactionId) ||
       typeof value.expiresAt !== 'number' || !Number.isFinite(value.expiresAt) ||
       value.expiresAt <= Date.now() || value.expiresAt > Date.now() + MAILBOX_OAUTH_MAX_AGE_MS
@@ -214,6 +217,7 @@ export function verifyMailboxOAuthState(state: string): SignedStatePayload | nul
       userId: value.userId,
       provider: value.provider,
       identityGroup: value.identityGroup,
+      ...(typeof value.reconnectAccountId === 'string' ? { reconnectAccountId: value.reconnectAccountId } : {}),
       transactionId: value.transactionId,
       expiresAt: value.expiresAt,
     }
@@ -226,6 +230,7 @@ export function buildMailboxOAuthAuthUrl(
   provider: MailboxOAuthProvider,
   redirectUri: string,
   state: string,
+  reconnect = false,
 ): string {
   if (provider === 'gmail') {
     const { clientId } = getGoogleConfig()
@@ -238,6 +243,7 @@ export function buildMailboxOAuthAuthUrl(
       include_granted_scopes: 'true',
       state,
     })
+    if (reconnect) params.set('prompt', 'consent select_account')
     return `${GMAIL_AUTH_ENDPOINT}?${params.toString()}`
   }
 
@@ -250,6 +256,7 @@ export function buildMailboxOAuthAuthUrl(
     scope: OUTLOOK_SCOPES,
     state,
   })
+  if (reconnect) params.set('prompt', 'select_account')
   return `${OUTLOOK_AUTH_ENDPOINT}?${params.toString()}`
 }
 

@@ -18,6 +18,9 @@ interface TimezoneSelectorProps {
   compact?: boolean
   /** Hide label text and show just the icon */
   iconOnly?: boolean
+  /** Draw temporary attention to the selector */
+  highlight?: boolean
+  onOpen?: () => void
 }
 
 type PanelTarget = 'primary' | 'add' | number // number = additional slot index
@@ -26,6 +29,8 @@ export default function TimezoneSelector({
   timezones,
   compact: _compact,
   iconOnly: _iconOnly,
+  highlight = false,
+  onOpen,
 }: TimezoneSelectorProps) {
   const compact = _compact ?? false
   const iconOnly = _iconOnly ?? false
@@ -88,31 +93,38 @@ export default function TimezoneSelector({
 
   return (
     <div>
-      <Button
-        emphasis={expanded ? 'solid' : 'outline'}
-        intent="info"
-        size={iconOnly || compact ? 'compact' : 'standard'}
-        onClick={() => setExpanded(true)}
-        aria-expanded={expanded}
-        aria-haspopup="dialog"
-        className="group"
-        title={iconOnly ? 'Change timezone' : `Timezone: ${primaryLabel}`}
-        aria-label={iconOnly ? 'Change timezone' : `Timezone: ${primaryLabel}`}
+      <div
+        className={highlight ? 'inline-flex rounded-md ring-2 ring-info animate-pulse motion-reduce:animate-none' : 'inline-flex'}
       >
-        <Globe
-          className={`${compact ? 'w-3.5 h-3.5' : 'w-4 h-4'} shrink-0 transition-transform duration-500 motion-reduce:transition-none ${expanded ? 'animate-spin-once motion-reduce:animate-none' : 'group-hover:rotate-12 motion-reduce:transform-none'}`}
-        />
-        {!iconOnly && <span>{compact ? primaryLabel : `Timezone: ${primaryLabel}`}</span>}
-        {!iconOnly && timezones.additional.length > 0 && (
-          <span
-            className={`px-1.5 py-0.5 text-xs rounded-full font-medium ${
-              expanded ? 'bg-info-foreground/25 text-info-foreground' : 'bg-info-muted text-info'
-            }`}
-          >
-            +{timezones.additional.length}
-          </span>
-        )}
-      </Button>
+        <Button
+          emphasis={expanded ? 'solid' : 'outline'}
+          intent="info"
+          size={iconOnly || compact ? 'compact' : 'standard'}
+          onClick={() => {
+            onOpen?.()
+            setExpanded(true)
+          }}
+          aria-expanded={expanded}
+          aria-haspopup="dialog"
+          className="group"
+          title={iconOnly ? 'Change timezone' : `Timezone: ${primaryLabel}`}
+          aria-label={iconOnly ? 'Change timezone' : `Timezone: ${primaryLabel}`}
+        >
+          <Globe
+            className={`${compact ? 'w-3.5 h-3.5' : 'w-4 h-4'} shrink-0 transition-transform duration-500 motion-reduce:transition-none ${expanded ? 'animate-spin-once motion-reduce:animate-none' : 'group-hover:rotate-12 motion-reduce:transform-none'}`}
+          />
+          {!iconOnly && <span>{compact ? primaryLabel : `Timezone: ${primaryLabel}`}</span>}
+          {!iconOnly && timezones.additional.length > 0 && (
+            <span
+              className={`px-1.5 py-0.5 text-xs rounded-full font-medium ${
+                expanded ? 'bg-info-foreground/25 text-info-foreground' : 'bg-info-muted text-info'
+              }`}
+            >
+              +{timezones.additional.length}
+            </span>
+          )}
+        </Button>
+      </div>
 
       <Dialog
         open={expanded}

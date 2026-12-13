@@ -19,7 +19,7 @@ interface UserEventRecord {
   start_time: string
   end_time: string
   is_public?: boolean
-  source_type: 'manual' | 'google_oauth' | 'google_public_url' | 'coordination_calendar'
+  source_type: 'manual' | 'google_oauth' | 'google_public_url' | 'coordination_calendar' | 'discord_events'
   source_id: string | null
   category_ids?: string[]
   recurrence_rule?: RecurrenceRule | null

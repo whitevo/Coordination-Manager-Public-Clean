@@ -36,6 +36,7 @@ export const MAILBOX_AI_ACCESS_ENTRIES: readonly MailboxAiAccessEntry[] = [
       'Read the email you have open and the messages currently listed.',
       'Turn a concrete sender, subject, or body phrase into an automation check.',
       'Summarise or compare threads you are looking at.',
+      'Explain how Thread View grouped or split threads using your threading settings and their day windows.',
     ],
     status: 'active',
   },

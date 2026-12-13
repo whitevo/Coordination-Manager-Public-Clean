@@ -88,6 +88,19 @@ Or via the Supabase Dashboard:
 
 ## 5. Local Development
 
+Existing Guardian databases must apply
+`Code/packages/database/migrations/042_guardian_image_spam.sql`, then
+`Code/packages/database/migrations/043_guardian_image_spam_rule_group.sql`, before deploying
+the updated API and bot. Fresh installs already include it in the Guardian
+feature baseline. The image-spam toggle is off by default; enable it per server
+in the Guardian dashboard's Server Settings and save. Grant **Moderate Members**
+for timeouts and **Manage Messages** plus **Read Message History** in each
+monitored channel. Discord role hierarchy restrictions still apply.
+Migration 043 seeds the dedicated image spam system rule group and backfills
+existing flag/action associations; it does not change detection or moderation
+outcomes. The group is identification-only in Configuration and is controlled
+per server, not by a regex group switch.
+
 ```bash
 cd Code/apps/discord-guardian
 pnpm install
@@ -141,6 +154,17 @@ Loaded X rules across Y groups
    - Add regex or wildcard patterns to each group
    - Enable/disable groups and individual rules
 4. The bot reloads rules from the database every 30 seconds
+
+Invite scanning also checks a normalized variant after removing markdown and
+fragmenting whitespace. Recognized `discord.gg`, `discord.com/invite`, and
+`discordapp.com/invite` URLs accept dot equivalents (`U+3002`, `U+FF0E`,
+`U+FF61`) and backslash path separators. Original content is retained in logs;
+existing markdown backslash escapes are still handled separately.
+
+The default invite rule group deletes matching messages but does not timeout
+members. Enable the group's timeout action in Configuration if desired, and
+grant the bot **Moderate Members** with an appropriate role hierarchy. A scan
+match does not override disabled channels, ignored roles, or group action settings.
 
 ### Example Patterns
 

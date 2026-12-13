@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 
 const { mockTheme } = vi.hoisted(() => ({
@@ -117,5 +117,29 @@ describe('Layout nav theme button and account menu', { timeout: 15000 }, () => {
     renderLayout()
     const pill = await waitFor(() => screen.getByRole('link', { name: /New friend requests/ }))
     expect(pill).toHaveClass('animate-pulse', 'motion-reduce:animate-none', 'bg-primary-subtle', 'text-primary')
+  })
+
+  it('orders Coordination Calendars, All Public Events, and Coordinate Events first in desktop and mobile navigation', () => {
+    renderLayout()
+
+    fireEvent.mouseEnter(screen.getByRole('button', { name: 'Tools' }))
+    const desktopLinks = within(screen.getByTestId('desktop-tools-menu')).getAllByRole('link')
+    const getCalendarToolOrder = (links: HTMLElement[]) => links
+      .map((link) => link.getAttribute('href'))
+      .filter((href): href is string => ['/calendars', '/events-calendar', '/coordinate-events'].includes(href ?? ''))
+
+    expect(getCalendarToolOrder(desktopLinks).slice(0, 3)).toEqual([
+      '/calendars',
+      '/events-calendar',
+      '/coordinate-events',
+    ])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }))
+    const mobileLinks = within(screen.getByTestId('mobile-navigation-scroll')).getAllByRole('link')
+    expect(getCalendarToolOrder(mobileLinks).slice(0, 3)).toEqual([
+      '/calendars',
+      '/events-calendar',
+      '/coordinate-events',
+    ])
   })
 })

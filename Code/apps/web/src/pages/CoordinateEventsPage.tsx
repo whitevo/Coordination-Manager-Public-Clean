@@ -17,6 +17,13 @@ import { getTopObstructionPx } from '../lib/top-obstruction'
 import { getRecurringEventStartsInRange, getUtcWeekRange, splitRecurringEventRule } from '../lib/recurrence'
 import CalendarSubscriptionList, { type CalendarSubscription as Subscription } from '@/components/calendar-subscription-list'
 import { stripHtmlTags } from '../lib/strip-html-tags'
+import { MarkdownComposer } from '@/components/lazy-time-management-editor'
+import { EventCreateEditor, type EventCreatePayload } from '@/components/event-create-editor'
+import { DiscordEventImport } from '@/components/discord-event-import'
+import { DiscordEventExport } from '@/components/discord-event-export'
+import { getEventCreateRange, type EventCreateRange } from '@/lib/event-create-range'
+import { getEventLocationDisplay } from '@/lib/event-location'
+import { ChoiceDialog } from '@/components/ui/ChoiceDialog'
 
 /** Strip HTML tags from text and render URLs as clickable links with copy buttons */
 function LinkifyText({ text }: { text: string }) {
@@ -64,7 +71,7 @@ const SLOT_HEIGHT = 48
 type UserEvent = {
   id: string
   user_id: string
-  source_type: 'manual' | 'google_oauth' | 'google_public_url' | 'coordination_calendar'
+  source_type: 'manual' | 'google_oauth' | 'google_public_url' | 'coordination_calendar' | 'discord_events'
   source_id: string | null
   external_event_id: string | null
   title: string
@@ -104,9 +111,10 @@ type EventOccurrence = {
 
 type CalendarSource = {
   id: string
-  source_type: 'google_oauth' | 'google_public_url'
+  source_type: 'google_oauth' | 'google_public_url' | 'discord_events'
   google_email: string | null
   public_url: string | null
+  discord_guild_id?: string | null
   display_name: string
   color: string
   is_active: boolean
@@ -269,6 +277,16 @@ const getEventSyncPriorityTime = (ev: UserEvent): number => {
   if (Number.isFinite(createdAtTs)) return createdAtTs
   const startTs = new Date(ev.start_time).getTime()
   return Number.isFinite(startTs) ? startTs : 0
+}
+
+const compareEventRepresentatives = (a: UserEvent, b: UserEvent): number => {
+  const isDiscordSeries = (event: UserEvent) => event.source_type === 'manual'
+    && event.external_event_id?.startsWith('discord:')
+    && normalizeRecurrenceRule(event.recurrence_rule).type !== 'none'
+  const seriesPriority = Number(Boolean(isDiscordSeries(b))) - Number(Boolean(isDiscordSeries(a)))
+  if (seriesPriority) return seriesPriority
+  const timeDifference = getEventSyncPriorityTime(b) - getEventSyncPriorityTime(a)
+  return timeDifference || b.created_at.localeCompare(a.created_at)
 }
 
 const loadStoredNetworkFilterModes = (): Record<string, NetworkFilterMode> => {
@@ -471,7 +489,19 @@ export default function CoordinateEventsPage() {
 
   // Import modal state
   const [showImportModal, setShowImportModal] = useState(false)
-  const [importType, setImportType] = useState<'calendar_source' | 'coordination_calendar' | null>(null)
+  const [importType, setImportType] = useState<'calendar_source' | 'coordination_calendar' | 'discord' | null>(null)
+  const importDiscordButtonRef = useRef<HTMLButtonElement>(null)
+  const focusImportSources = useRef(false)
+  const returnToImportSources = () => {
+    focusImportSources.current = true
+    setImportType(null)
+  }
+  useEffect(() => {
+    if (showImportModal && importType === null && focusImportSources.current) {
+      importDiscordButtonRef.current?.focus()
+      focusImportSources.current = false
+    }
+  }, [showImportModal, importType])
   const [importSourceId, setImportSourceId] = useState('')
   const [importCalendarHash, setImportCalendarHash] = useState('')
   const [importMonths, setImportMonths] = useState(3) // How many months ahead to import
@@ -506,23 +536,15 @@ export default function CoordinateEventsPage() {
   const [syncErrorDetailsHovered, setSyncErrorDetailsHovered] = useState(false)
   const syncErrorDetailsRef = useRef<HTMLDivElement>(null)
 
-  // Create event modal state
-  const [showCreateModal, setShowCreateModal] = useState(false)
-  const [createForm, setCreateForm] = useState({
-    title: '',
-    description: '',
-    meeting_link: '',
-    location: '',
-    start_date: '',
-    start_time: '09:00',
-    end_date: '',
-    end_time: '10:00',
-    is_public: false,
-  })
+  const [createRange, setCreateRange] = useState<EventCreateRange | null>(null)
+  const [createdEventVisibility, setCreatedEventVisibility] = useState<{ event: UserEvent; modeName: string } | null>(null)
+  const [isSelectingForCreate, setIsSelectingForCreate] = useState(false)
+  const selectingForCreateRef = useRef(false)
 
   // Selected event for details
   type GridItem = { kind: 'event'; data: EventOccurrence } | { kind: 'sub'; data: SubscribedMeeting }
   const [selectedEvent, setSelectedEvent] = useState<UserEvent | null>(null)
+  const selectedEventLocation = selectedEvent ? getEventLocationDisplay(selectedEvent) : null
   // Start of the clicked occurrence; selectedEvent holds the series row for recurring items.
   const [selectedOccurrenceStart, setSelectedOccurrenceStart] = useState<string | null>(null)
   const [selectedSubMeeting, setSelectedSubMeeting] = useState<SubscribedMeeting | null>(null)
@@ -599,7 +621,28 @@ export default function CoordinateEventsPage() {
   // Grid area drag-selection
   const [selectedCells, setSelectedCells] = useState<Set<string>>(new Set())
   const [isDragging, setIsDragging] = useState(false)
-  const [dragStart, setDragStart] = useState<string | null>(null)
+  const selectedCellsRef = useRef<Set<string>>(new Set())
+  const isDraggingRef = useRef(false)
+  const dragStartRef = useRef<string | null>(null)
+
+  const cancelCreateSelection = useCallback(() => {
+    selectingForCreateRef.current = false
+    isDraggingRef.current = false
+    dragStartRef.current = null
+    selectedCellsRef.current = new Set()
+    setIsSelectingForCreate(false)
+    setIsDragging(false)
+    setSelectedCells(new Set())
+  }, [])
+
+  useEffect(() => {
+    if (!isSelectingForCreate) return
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') cancelCreateSelection()
+    }
+    window.addEventListener('keydown', cancelOnEscape)
+    return () => window.removeEventListener('keydown', cancelOnEscape)
+  }, [isSelectingForCreate, cancelCreateSelection])
 
   // Collapsible section states
   const [_bulkExpanded, _setBulkExpanded] = useState(false)
@@ -643,6 +686,14 @@ export default function CoordinateEventsPage() {
     if (hasFocusedNetworks) return mode === 'focus' || mode === 'pinned'
     return true
   }, [networkFilterModes])
+
+  const createdNetworkName = createdEventVisibility
+    ? getNetworkLabel(createdEventVisibility.event.source_type, createdEventVisibility.event.source_id) : MAIN_NETWORK_LABEL
+  const createdNetworkHidden = Boolean(createdEventVisibility && !isNetworkVisibleByName(createdNetworkName))
+  const createdPrivateHidden = Boolean(createdEventVisibility && showOnlyPublic && !createdEventVisibility.event.is_public)
+  useEffect(() => {
+    if (createdEventVisibility && !createdNetworkHidden && !createdPrivateHidden) setCreatedEventVisibility(null)
+  }, [createdEventVisibility, createdNetworkHidden, createdPrivateHidden])
 
   const isEventFlagged = useCallback((ev: UserEvent): boolean => {
     if (activeFlaggedTargetIds.has(ev.id)) return true
@@ -948,7 +999,7 @@ export default function CoordinateEventsPage() {
 
         return null
       })
-      .filter((item): item is { source_type: 'google_oauth' | 'google_public_url' | 'coordination_calendar'; source_id: string; auto_sync: boolean; auto_publish_new: boolean; range_months: number } => !!item)
+      .filter((item): item is { source_type: 'google_oauth' | 'google_public_url' | 'coordination_calendar' | 'discord_events'; source_id: string; auto_sync: boolean; auto_publish_new: boolean; range_months: number } => !!item)
 
     const timer = window.setTimeout(() => {
       void apiClient.put('/api/user-events/sync-prefs', { prefs: payloadPrefs }).catch(() => {
@@ -961,7 +1012,7 @@ export default function CoordinateEventsPage() {
 
   const sourceSyncConfigs = useMemo(() => {
     const configs: Array<{
-      source_type: 'google_oauth' | 'google_public_url' | 'coordination_calendar'
+      source_type: 'google_oauth' | 'google_public_url' | 'coordination_calendar' | 'discord_events'
       source_id: string
       range_months: number
       auto_publish_new: boolean
@@ -980,7 +1031,7 @@ export default function CoordinateEventsPage() {
 
       if (sourceTypeRaw === 'calendar_source') {
         const src = calendarSources.find(s => s.id === sourceId)
-        if (!src) continue
+        if (!src || (src.source_type === 'discord_events' && !src.is_active)) continue
         configs.push({
           source_type: src.source_type,
           source_id: sourceId,
@@ -1176,26 +1227,17 @@ export default function CoordinateEventsPage() {
   const representativeEvents = useMemo(() => {
     const reps: UserEvent[] = []
     for (const list of eventGroups.values()) {
-      const sorted = [...list].sort((a, b) => {
-        const aTs = getEventSyncPriorityTime(a)
-        const bTs = getEventSyncPriorityTime(b)
-        if (aTs !== bTs) return bTs - aTs
-        return b.created_at.localeCompare(a.created_at)
-      })
-      reps.push(sorted[0])
+      const sorted = list.filter(event => (!showOnlyPublic || event.is_public)
+        && isNetworkVisibleByName(getNetworkLabel(event.source_type, event.source_id))).sort(compareEventRepresentatives)
+      if (sorted[0]) reps.push(sorted[0])
     }
     return reps
-  }, [eventGroups])
+  }, [eventGroups, showOnlyPublic, isNetworkVisibleByName, getNetworkLabel])
 
   const groupedEventsByRepresentativeId = useMemo(() => {
     const byId = new Map<string, UserEvent[]>()
     for (const list of eventGroups.values()) {
-      const sorted = [...list].sort((a, b) => {
-        const aTs = getEventSyncPriorityTime(a)
-        const bTs = getEventSyncPriorityTime(b)
-        if (aTs !== bTs) return bTs - aTs
-        return b.created_at.localeCompare(a.created_at)
-      })
+      const sorted = [...list].sort(compareEventRepresentatives)
       byId.set(sorted[0].id, sorted)
     }
     return byId
@@ -1205,11 +1247,8 @@ export default function CoordinateEventsPage() {
     const occurrences: EventOccurrence[] = []
 
     for (const ev of representativeEvents) {
-      if (showOnlyPublic) {
-        if (!ev.is_public) continue
-      } else {
-        if (!isNetworkVisibleByName(getNetworkLabel(ev.source_type, ev.source_id))) continue
-      }
+      if (showOnlyPublic && !ev.is_public) continue
+      if (!isNetworkVisibleByName(getNetworkLabel(ev.source_type, ev.source_id))) continue
 
       const baseStart = new Date(ev.start_time)
       const baseEnd = new Date(ev.end_time)
@@ -1253,10 +1292,9 @@ export default function CoordinateEventsPage() {
       const mEnd = new Date(m.end_time)
       const matchesTime = mStart < weekEnd && mEnd > utcWeekStart
       if (!matchesTime) return false
-      if (showOnlyPublic) return true
       return isNetworkVisibleByName(getNetworkLabel('sub', m.calendar_hash, m.calendar_title || 'Subscription'))
     })
-  }, [subscribedMeetings, utcWeekStart, weekEnd, getNetworkLabel, isNetworkVisibleByName, showOnlyPublic])
+  }, [subscribedMeetings, utcWeekStart, weekEnd, getNetworkLabel, isNetworkVisibleByName])
 
   // Combined items for grid display
 
@@ -1341,8 +1379,10 @@ export default function CoordinateEventsPage() {
 
   const handleCellMouseDown = (day: Date, time: string) => {
     const cellId = getCellId(day, time)
+    isDraggingRef.current = true
+    dragStartRef.current = cellId
+    selectedCellsRef.current = new Set([cellId])
     setIsDragging(true)
-    setDragStart(cellId)
     setSelectedCells(new Set([cellId]))
     // Close any detail modals
     setSelectedEvent(null)
@@ -1350,15 +1390,29 @@ export default function CoordinateEventsPage() {
   }
 
   const handleCellMouseEnter = (day: Date, time: string) => {
-    if (!isDragging || !dragStart) return
+    if (!isDraggingRef.current || !dragStartRef.current) return
     const cellId = getCellId(day, time)
-    const rectangleCells = getCellsInRectangle(dragStart, cellId)
+    const rectangleCells = getCellsInRectangle(dragStartRef.current, cellId)
+    selectedCellsRef.current = rectangleCells
     setSelectedCells(rectangleCells)
   }
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (finishSelection = true) => {
+    const wasDragging = isDraggingRef.current
+    isDraggingRef.current = false
+    dragStartRef.current = null
     setIsDragging(false)
-    setDragStart(null)
+    if (!wasDragging || !finishSelection || !selectingForCreateRef.current) return
+    const range = getEventCreateRange(selectedCellsRef.current, timeInterval)
+    if (!range) {
+      showToast('Select one continuous time range on a single day. You can extend dates in the editor afterward.', 'error')
+      selectedCellsRef.current = new Set()
+      setSelectedCells(new Set())
+      return
+    }
+    selectingForCreateRef.current = false
+    setIsSelectingForCreate(false)
+    setCreateRange(range)
   }
 
   const handleCellPointerDown = (e: React.PointerEvent<HTMLDivElement>, day: Date, time: string) => {
@@ -1375,6 +1429,15 @@ export default function CoordinateEventsPage() {
   const handleCellPointerEnter = (e: React.PointerEvent<HTMLDivElement>, day: Date, time: string) => {
     if (e.pointerType === 'mouse') return
     handleCellMouseEnter(day, time)
+  }
+
+  const handleGridPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === 'mouse' || !isDraggingRef.current) return
+    const cell = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('[data-event-cell]')
+    const cellId = cell?.dataset.eventCell
+    if (!cellId) return
+    const { date, time } = parseCellId(cellId)
+    handleCellMouseEnter(parse(date, 'yyyy-MM-dd', new Date()), time)
   }
 
   useEffect(() => {
@@ -1789,30 +1852,27 @@ export default function CoordinateEventsPage() {
 
   // ─── Create event ─────────────────────────────────────────
 
-  const handleCreateEvent = async () => {
-    if (!createForm.title || !createForm.start_date || !createForm.end_date) return
-    try {
-      const startISO = new Date(`${createForm.start_date}T${createForm.start_time}:00Z`).toISOString()
-      const endISO = new Date(`${createForm.end_date}T${createForm.end_time}:00Z`).toISOString()
+  const startCreateSelection = () => {
+    cancelCreateSelection()
+    selectingForCreateRef.current = true
+    setIsSelectingForCreate(true)
+    setSelectedEvent(null)
+    setSelectedSubMeeting(null)
+    setIsLeftToolsPanelOpen(false)
+    calendarGridRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+    calendarGridRef.current?.focus({ preventScroll: true })
+  }
 
-      await apiClient.post('/api/user-events', {
-        title: createForm.title,
-        description: createForm.description || null,
-        meeting_link: createForm.meeting_link || null,
-        location: createForm.location || null,
-        start_time: startISO,
-        end_time: endISO,
-        is_public: createForm.is_public,
-      })
-
-      await fetchEvents()
-      setShowCreateModal(false)
-      setCreateForm({
-        title: '', description: '', meeting_link: '', location: '',
-        start_date: '', start_time: '09:00', end_date: '', end_time: '10:00', is_public: false,
-      })
-    } catch (err) {
-      console.error('Failed to create event:', err)
+  const handleCreateEvent = async (payload: EventCreatePayload, modeName: string) => {
+    const { data } = await apiClient.post<{ event: UserEvent }>('/api/user-events', payload)
+    setEvents(previous => [...previous.filter(event => event.id !== data.event.id), data.event])
+    setCreateRange(null)
+    cancelCreateSelection()
+    if (payload.is_public) notifyPublicEventsSync('public-toggle')
+    showToast('Event created.')
+    const network = getNetworkLabel(data.event.source_type, data.event.source_id)
+    if (!isNetworkVisibleByName(network) || (showOnlyPublic && !data.event.is_public)) {
+      setCreatedEventVisibility({ event: data.event, modeName })
     }
   }
 
@@ -2058,7 +2118,7 @@ export default function CoordinateEventsPage() {
     if (!srcId) return null
 
     if (srcType === 'coordination_calendar') return `coordination_calendar:${srcId}`
-    if (srcType === 'google_oauth' || srcType === 'google_public_url') return `calendar_source:${srcId}`
+    if (srcType === 'google_oauth' || srcType === 'google_public_url' || srcType === 'discord_events') return `calendar_source:${srcId}`
     return null
   }
 
@@ -2205,7 +2265,7 @@ export default function CoordinateEventsPage() {
     const sourceNameByPrefKey = new Map<string, { sourceLabel: string; sourceTypeLabel: string }>()
 
     for (const src of calendarSources) {
-      const kind = src.source_type === 'google_oauth' ? 'Google account' : 'Public calendar URL'
+      const kind = src.source_type === 'google_oauth' ? 'Google account' : src.source_type === 'discord_events' ? 'Discord server' : 'Public calendar URL'
       sourceNameByPrefKey.set(`calendar_source:${src.id}`, {
         sourceLabel: src.display_name || src.google_email || src.id,
         sourceTypeLabel: kind,
@@ -2432,7 +2492,7 @@ export default function CoordinateEventsPage() {
                       </div>
                     </label>
                     <p className="text-[10px] text-muted-foreground leading-tight pl-6">
-                      When enabled, only meetings that are published to the public Events Calendar are displayed. Includes public items from hidden networks.
+                      When enabled, only meetings that are published to the public Events Calendar are displayed. Network View settings still apply.
                     </p>
                   </div>
                 )}
@@ -2462,7 +2522,7 @@ export default function CoordinateEventsPage() {
                   panelId="coordinate-events-networks"
                 />
                 {networksExpanded && (
-                  <div id="coordinate-events-networks" className="px-3 pb-2">
+                  <div id="coordinate-events-networks" data-ai-guide-target="network-list" tabIndex={-1} className="px-3 pb-2">
                     {networks.length === 0 ? (
                       <p className="rounded-md border border-border bg-background/50 p-3 text-xs text-muted-foreground">
                         No networks available yet. Import or create events to populate this list.
@@ -2623,6 +2683,7 @@ export default function CoordinateEventsPage() {
                               intent="primary"
                               size="compact"
                               fullWidth
+                              data-ai-guide-target="publish-network-events"
                               icon={<Eye className="w-3.5 h-3.5" />}
                               onClick={() => {
                                 const selected = selectedPublishNetworks
@@ -2772,6 +2833,7 @@ export default function CoordinateEventsPage() {
                   emphasis="outline"
                   size="compact"
                   icon={<PanelLeftOpen className="w-4 h-4" />}
+                  data-ai-guide-target="networks"
                   onClick={() => setIsLeftToolsPanelOpen(true)}
                 >
                   Tools
@@ -2781,6 +2843,7 @@ export default function CoordinateEventsPage() {
                 <>
                   <ToggleButton
                     size="compact"
+                    data-ai-guide-target="networks"
                     pressed={isLeftToolsPanelOpen && networksExpanded}
                     onPressedChange={() => {
                       if (!isLeftToolsPanelOpen) {
@@ -2831,7 +2894,8 @@ export default function CoordinateEventsPage() {
                 intent="primary"
                 size="compact"
                 icon={<Plus className="w-4 h-4" />}
-                onClick={() => setShowCreateModal(true)}
+                data-ai-guide-target="create-event"
+                onClick={startCreateSelection}
               >
                 Create Event
               </Button>
@@ -2839,6 +2903,7 @@ export default function CoordinateEventsPage() {
                 emphasis="outline"
                 size="compact"
                 icon={<Download className="w-4 h-4" />}
+                data-ai-guide-target="import-events"
                 onClick={() => { setShowImportModal(true); setImportType(null); setImportResult(null); fetchCoordCalendars() }}
               >
                 Import
@@ -2991,7 +3056,13 @@ export default function CoordinateEventsPage() {
       </div>
 
       {/* Selection Toolbar */}
-      {selectedCells.size > 0 && (
+      {isSelectingForCreate && (
+        <div role="status" className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-info-muted bg-info-subtle px-3 py-2 text-sm text-info">
+          <span className="flex-1">Select a time range on one day, then release to open the editor. You can also focus a slot and press Enter.</span>
+          <Button emphasis="outline" size="compact" onClick={cancelCreateSelection}>Cancel selection</Button>
+        </div>
+      )}
+      {selectedCells.size > 0 && !isSelectingForCreate && !createRange && (
         <div className="mb-2 px-3 py-2 bg-info-subtle border border-info-muted rounded-lg flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-info">
             {selectedCells.size} slot{selectedCells.size !== 1 ? 's' : ''} selected
@@ -3073,11 +3144,14 @@ export default function CoordinateEventsPage() {
       {/* Calendar Grid */}
       <div
         ref={calendarGridRef}
+        data-ai-guide-target="event-calendar"
+        tabIndex={-1}
         className="flex-1 overflow-auto border border-border rounded-lg bg-card select-none"
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
-        onPointerUp={handleMouseUp}
-        onPointerCancel={handleMouseUp}
+        onMouseUp={() => handleMouseUp()}
+        onMouseLeave={() => handleMouseUp(false)}
+        onPointerUp={() => handleMouseUp()}
+        onPointerCancel={() => { handleMouseUp(false); if (selectingForCreateRef.current) setSelectedCells(new Set()) }}
+        onPointerMove={handleGridPointerMove}
       >
         {eventsLoading ? (
           <div className="flex items-center justify-center h-full">
@@ -3199,6 +3273,16 @@ export default function CoordinateEventsPage() {
                     return (
                       <div
                         key={slot.dayIdx}
+                        data-event-cell={cellId}
+                        role={isSelectingForCreate ? 'button' : undefined}
+                        tabIndex={isSelectingForCreate ? 0 : undefined}
+                        aria-label={isSelectingForCreate ? `Select ${format(day, 'yyyy-MM-dd')} ${time} UTC` : undefined}
+                        onKeyDown={event => {
+                          if (!isSelectingForCreate || (event.key !== 'Enter' && event.key !== ' ')) return
+                          event.preventDefault()
+                          handleCellMouseDown(day, time)
+                          handleMouseUp()
+                        }}
                         onPointerDown={(e) => handleCellPointerDown(e, day, time)}
                         onPointerEnter={(e) => handleCellPointerEnter(e, day, time)}
                         onMouseDown={(e) => { e.preventDefault(); handleCellMouseDown(day, time) }}
@@ -3216,6 +3300,7 @@ export default function CoordinateEventsPage() {
 
               {/* Events overlay */}
               <div
+                className={isSelectingForCreate ? '[&_*]:!pointer-events-none' : undefined}
                 style={{
                   position: 'absolute',
                   top: 0,
@@ -3471,15 +3556,13 @@ export default function CoordinateEventsPage() {
               )}
 
               {selectedEvent.description && (
-                <p className="text-muted-foreground text-xs whitespace-pre-wrap break-all border-l-2 border-border pl-3 py-1">
-                  <LinkifyText text={selectedEvent.description} />
-                </p>
+                <MarkdownComposer value={stripHtmlTags(selectedEvent.description)} onChange={() => {}} readOnly showToolbar={false} compact placeholder="" />
               )}
 
-              {isSafeUrl(selectedEvent.meeting_link) && (
+              {selectedEventLocation?.meeting_link && (
                 <div className="flex items-center gap-2">
                   <a
-                    href={selectedEvent.meeting_link ?? undefined}
+                    href={selectedEventLocation.meeting_link}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex items-center gap-1.5 text-primary hover:underline text-xs min-w-0 break-all"
@@ -3489,16 +3572,16 @@ export default function CoordinateEventsPage() {
                   </a>
                   <IconButton
                     label="Copy link"
-                    onClick={() => { navigator.clipboard.writeText(selectedEvent.meeting_link!); setCopiedLink(true); setTimeout(() => setCopiedLink(false), 2000) }}
+                    onClick={() => { navigator.clipboard.writeText(selectedEventLocation.meeting_link!); setCopiedLink(true); setTimeout(() => setCopiedLink(false), 2000) }}
                     icon={copiedLink ? <Check className="w-3.5 h-3.5 text-success" /> : <Copy className="w-3.5 h-3.5" />}
                   />
                 </div>
               )}
 
-              {selectedEvent.location && (
+              {selectedEventLocation?.location && (
                 <div className="text-xs text-muted-foreground">
                   <span className="mr-1">📍</span>
-                  <LinkifyText text={selectedEvent.location} />
+                  <LinkifyText text={selectedEventLocation.location} />
                 </div>
               )}
 
@@ -3532,7 +3615,50 @@ export default function CoordinateEventsPage() {
             </div>
 
             {/* Add to Calendar buttons */}
-            <div className="flex items-center gap-2 mt-4 pt-3 border-t border-border">
+            <div className="mt-4 pt-3 border-t border-border">
+              <p className="mb-2 text-sm text-muted-foreground">Add to</p>
+              <div className="flex flex-wrap items-center gap-2">
+              {googleOAuthSources.length === 1 ? (
+                <Button
+                  intent="primary"
+                  icon={<CalendarPlus className="w-4 h-4" />}
+                  onClick={() => handleSyncToGoogle({
+                    title: selectedEvent.title, description: selectedEvent.description,
+                    start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
+                    meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
+                  })}
+                  disabled={syncingToGoogle}
+                  className="flex-1"
+                  title={`Add to ${googleOAuthSources[0].display_name}`}
+                >
+                  {syncingToGoogle ? 'Syncing...' : 'Google'}
+                </Button>
+              ) : googleOAuthSources.length > 1 ? (
+                <Button
+                  intent="primary"
+                  icon={<CalendarPlus className="w-4 h-4" />}
+                  onClick={() => setShowGoogleSyncPicker({
+                    title: selectedEvent.title, description: selectedEvent.description,
+                    start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
+                    meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
+                  })}
+                  className="flex-1"
+                  title="Choose which Google Calendar to add to"
+                >
+                  Google
+                </Button>
+              ) : (
+                <a
+                  href={`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(selectedEvent.title)}&dates=${new Date(selectedEvent.start_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}/${new Date(selectedEvent.end_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}${selectedEvent.description ? `&details=${encodeURIComponent(selectedEvent.description)}` : ''}${selectedEvent.location ? `&location=${encodeURIComponent(selectedEvent.location)}` : selectedEvent.meeting_link ? `&location=${encodeURIComponent(selectedEvent.meeting_link)}` : ''}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:opacity-90 transition-colors"
+                  title="Add to Google Calendar"
+                >
+                  <CalendarPlus className="w-4 h-4" />
+                  Google
+                </a>
+              )}
               <a
                 href={buildOutlookCalendarUrl({
                   title: selectedEvent.title,
@@ -3550,6 +3676,10 @@ export default function CoordinateEventsPage() {
                 <CalendarPlus className="w-4 h-4" />
                 Outlook
               </a>
+              {events.some(event => event.id === selectedEvent.id) && (
+                <DiscordEventExport eventId={selectedEvent.id} kind="user_event" occurrenceStart={selectedOccurrenceStart ?? selectedEvent.start_time}
+                  onSavedClose={() => { setSelectedEvent(null); void fetchEvents(); notifyPublicEventsSync('discord-description-saved') }} />
+              )}
               <Button
                 icon={<Download className="w-4 h-4" />}
                 onClick={() => downloadICSFile({
@@ -3564,47 +3694,7 @@ export default function CoordinateEventsPage() {
               >
                 .ics
               </Button>
-              {googleOAuthSources.length === 1 ? (
-                <Button
-                  intent="primary"
-                  icon={<CalendarPlus className="w-4 h-4" />}
-                  onClick={() => handleSyncToGoogle({
-                    title: selectedEvent.title, description: selectedEvent.description,
-                    start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
-                    meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
-                  })}
-                  disabled={syncingToGoogle}
-                  className="flex-1"
-                  title={`Add to ${googleOAuthSources[0].display_name}`}
-                >
-                  {syncingToGoogle ? 'Syncing...' : 'Add to Google'}
-                </Button>
-              ) : googleOAuthSources.length > 1 ? (
-                <Button
-                  intent="primary"
-                  icon={<CalendarPlus className="w-4 h-4" />}
-                  onClick={() => setShowGoogleSyncPicker({
-                    title: selectedEvent.title, description: selectedEvent.description,
-                    start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
-                    meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
-                  })}
-                  className="flex-1"
-                  title="Choose which Google Calendar to add to"
-                >
-                  Add to Google
-                </Button>
-              ) : (
-                <a
-                  href={`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(selectedEvent.title)}&dates=${new Date(selectedEvent.start_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}/${new Date(selectedEvent.end_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}${selectedEvent.description ? `&details=${encodeURIComponent(selectedEvent.description)}` : ''}${selectedEvent.location ? `&location=${encodeURIComponent(selectedEvent.location)}` : selectedEvent.meeting_link ? `&location=${encodeURIComponent(selectedEvent.meeting_link)}` : ''}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:opacity-90 transition-colors"
-                  title="Add to Google Calendar"
-                >
-                  <CalendarPlus className="w-4 h-4" />
-                  Google Calendar
-                </a>
-              )}
+              </div>
             </div>
 
             {/* Meeting page link for coordination calendar events */}
@@ -3769,7 +3859,50 @@ export default function CoordinateEventsPage() {
             </div>
 
             {/* Add to Calendar buttons */}
-            <div className="flex items-center gap-2 mt-4 pt-3 border-t border-border">
+            <div className="mt-4 pt-3 border-t border-border">
+              <p className="mb-2 text-sm text-muted-foreground">Add to</p>
+              <div className="flex flex-wrap items-center gap-2">
+              {googleOAuthSources.length === 1 ? (
+                <Button
+                  intent="primary"
+                  icon={<CalendarPlus className="w-4 h-4" />}
+                  onClick={() => handleSyncToGoogle({
+                    title: resolveMeetingTitle({ title: selectedSubMeeting.title, calendarTitle: selectedSubMeeting.calendar_title }), description: selectedSubMeeting.description,
+                    start_time: selectedSubMeeting.start_time, end_time: selectedSubMeeting.end_time,
+                    meeting_link: selectedSubMeeting.meeting_link,
+                  })}
+                  disabled={syncingToGoogle}
+                  className="flex-1"
+                  title={`Add to ${googleOAuthSources[0].display_name}`}
+                >
+                  {syncingToGoogle ? 'Syncing...' : 'Google'}
+                </Button>
+              ) : googleOAuthSources.length > 1 ? (
+                <Button
+                  intent="primary"
+                  icon={<CalendarPlus className="w-4 h-4" />}
+                  onClick={() => setShowGoogleSyncPicker({
+                    title: resolveMeetingTitle({ title: selectedSubMeeting.title, calendarTitle: selectedSubMeeting.calendar_title }), description: selectedSubMeeting.description,
+                    start_time: selectedSubMeeting.start_time, end_time: selectedSubMeeting.end_time,
+                    meeting_link: selectedSubMeeting.meeting_link,
+                  })}
+                  className="flex-1"
+                  title="Choose which Google Calendar to add to"
+                >
+                  Google
+                </Button>
+              ) : (
+                <a
+                  href={`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(resolveMeetingTitle({ title: selectedSubMeeting.title, calendarTitle: selectedSubMeeting.calendar_title }))}&dates=${new Date(selectedSubMeeting.start_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}/${new Date(selectedSubMeeting.end_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}${selectedSubMeeting.description ? `&details=${encodeURIComponent(selectedSubMeeting.description)}` : ''}${selectedSubMeeting.meeting_link ? `&location=${encodeURIComponent(selectedSubMeeting.meeting_link)}` : ''}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:opacity-90 transition-colors"
+                  title="Add to Google Calendar"
+                >
+                  <CalendarPlus className="w-4 h-4" />
+                  Google
+                </a>
+              )}
               <a
                 href={buildOutlookCalendarUrl({
                   title: resolveMeetingTitle({ title: selectedSubMeeting.title, calendarTitle: selectedSubMeeting.calendar_title }),
@@ -3799,47 +3932,7 @@ export default function CoordinateEventsPage() {
               >
                 .ics
               </Button>
-              {googleOAuthSources.length === 1 ? (
-                <Button
-                  intent="primary"
-                  icon={<CalendarPlus className="w-4 h-4" />}
-                  onClick={() => handleSyncToGoogle({
-                    title: resolveMeetingTitle({ title: selectedSubMeeting.title, calendarTitle: selectedSubMeeting.calendar_title }), description: selectedSubMeeting.description,
-                    start_time: selectedSubMeeting.start_time, end_time: selectedSubMeeting.end_time,
-                    meeting_link: selectedSubMeeting.meeting_link,
-                  })}
-                  disabled={syncingToGoogle}
-                  className="flex-1"
-                  title={`Add to ${googleOAuthSources[0].display_name}`}
-                >
-                  {syncingToGoogle ? 'Syncing...' : 'Add to Google'}
-                </Button>
-              ) : googleOAuthSources.length > 1 ? (
-                <Button
-                  intent="primary"
-                  icon={<CalendarPlus className="w-4 h-4" />}
-                  onClick={() => setShowGoogleSyncPicker({
-                    title: resolveMeetingTitle({ title: selectedSubMeeting.title, calendarTitle: selectedSubMeeting.calendar_title }), description: selectedSubMeeting.description,
-                    start_time: selectedSubMeeting.start_time, end_time: selectedSubMeeting.end_time,
-                    meeting_link: selectedSubMeeting.meeting_link,
-                  })}
-                  className="flex-1"
-                  title="Choose which Google Calendar to add to"
-                >
-                  Add to Google
-                </Button>
-              ) : (
-                <a
-                  href={`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(resolveMeetingTitle({ title: selectedSubMeeting.title, calendarTitle: selectedSubMeeting.calendar_title }))}&dates=${new Date(selectedSubMeeting.start_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}/${new Date(selectedSubMeeting.end_time).toISOString().replace(/[-:]/g, '').replace(/\.\\d{3}/, '')}${selectedSubMeeting.description ? `&details=${encodeURIComponent(selectedSubMeeting.description)}` : ''}${selectedSubMeeting.meeting_link ? `&location=${encodeURIComponent(selectedSubMeeting.meeting_link)}` : ''}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:opacity-90 transition-colors"
-                  title="Add to Google Calendar"
-                >
-                  <CalendarPlus className="w-4 h-4" />
-                  Google Calendar
-                </a>
-              )}
+              </div>
             </div>
 
             {/* Meeting page link */}
@@ -3907,153 +4000,101 @@ export default function CoordinateEventsPage() {
         </Dialog>
       )}
 
-      {/* Create Event Modal */}
-      {showCreateModal && (
-        <Dialog
+      {createRange && (
+        <EventCreateEditor range={createRange} intervalMinutes={timeInterval} isPhoneLayout={isPhoneViewport}
+          onClose={() => { setCreateRange(null); cancelCreateSelection() }} onSave={handleCreateEvent} />
+      )}
+
+      {createdEventVisibility && (createdNetworkHidden || createdPrivateHidden) && (
+        <ChoiceDialog<'pin' | 'only' | 'private'>
           open
-          onClose={() => setShowCreateModal(false)}
-          title="Create Event"
-          kind="focusModal"
-          size="md"
-          showCloseButton
-        >
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium mb-1">Title *</label>
-                <input
-                  type="text"
-                  value={createForm.title}
-                  onChange={e => setCreateForm(p => ({ ...p, title: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-border rounded-md bg-background focus:outline-hidden focus:ring-2 focus:ring-primary"
-                  placeholder="Event title"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium mb-1">Description</label>
-                <textarea
-                  value={createForm.description}
-                  onChange={e => setCreateForm(p => ({ ...p, description: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-border rounded-md bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none"
-                  rows={2}
-                  placeholder="Optional description"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium mb-1">Meeting Link</label>
-                <input
-                  type="url"
-                  value={createForm.meeting_link}
-                  onChange={e => setCreateForm(p => ({ ...p, meeting_link: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-border rounded-md bg-background focus:outline-hidden focus:ring-2 focus:ring-primary"
-                  placeholder="https://..."
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium mb-1">Start Date *</label>
-                  <input
-                    type="date"
-                    value={createForm.start_date}
-                    onChange={e => setCreateForm(p => ({ ...p, start_date: e.target.value, end_date: p.end_date || e.target.value }))}
-                    className="w-full px-3 py-2 text-sm border border-border rounded-md bg-background focus:outline-hidden focus:ring-2 focus:ring-primary"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">Start Time</label>
-                  <input
-                    type="time"
-                    value={createForm.start_time}
-                    onChange={e => setCreateForm(p => ({ ...p, start_time: e.target.value }))}
-                    className="w-full px-3 py-2 text-sm border border-border rounded-md bg-background focus:outline-hidden focus:ring-2 focus:ring-primary"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">End Date *</label>
-                  <input
-                    type="date"
-                    value={createForm.end_date}
-                    onChange={e => setCreateForm(p => ({ ...p, end_date: e.target.value }))}
-                    className="w-full px-3 py-2 text-sm border border-border rounded-md bg-background focus:outline-hidden focus:ring-2 focus:ring-primary"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">End Time</label>
-                  <input
-                    type="time"
-                    value={createForm.end_time}
-                    onChange={e => setCreateForm(p => ({ ...p, end_time: e.target.value }))}
-                    className="w-full px-3 py-2 text-sm border border-border rounded-md bg-background focus:outline-hidden focus:ring-2 focus:ring-primary"
-                  />
-                </div>
-              </div>
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={createForm.is_public}
-                  onChange={e => setCreateForm(p => ({ ...p, is_public: e.target.checked }))}
-                  className="rounded"
-                />
-                <Eye className="w-3.5 h-3.5 text-success" />
-                Publish to Events Calendar
-              </label>
-            </div>
-
-            <div className="flex gap-2 mt-4 pt-3 border-t border-border">
-              <Button emphasis="ghost" onClick={() => setShowCreateModal(false)} className="flex-1">
-                Cancel
-              </Button>
-              <Button
-                intent="primary"
-                onClick={handleCreateEvent}
-                disabled={!createForm.title || !createForm.start_date || !createForm.end_date}
-                className="flex-1"
-              >
-                Create
-              </Button>
-            </div>
-        </Dialog>
+          title="Event created, but hidden from your current view"
+          description={[
+            `"${createdEventVisibility.event.title}" was saved to Calendar Mode "${createdEventVisibility.modeName}".`,
+            `Network: ${createdNetworkName}. View status: ${getNetworkFilterButtonLabel(networkFilterModes[createdNetworkName])}.`,
+            createdNetworkHidden && networkFilterModes[createdNetworkName] !== 'hidden'
+              ? 'Another network is set to Only, so this network is excluded.' : '',
+            createdPrivateHidden ? 'Show Only Public is enabled and this event is private.' : '',
+            'These choices change your view only, not the event or its publication status.',
+          ].filter(Boolean).join('\n')}
+          choices={[
+            ...(createdNetworkHidden ? [
+              { value: 'pin' as const, label: 'Pin network', description: 'Keep this network visible alongside your other networks.' },
+              { value: 'only' as const, label: 'Show only this network', description: 'Focus this network and remove other Pin and Only view settings.' },
+            ] : []),
+            ...(createdPrivateHidden ? [
+              { value: 'private' as const, label: 'Show private events', description: 'Turn off Show Only Public without publishing your event.' },
+            ] : []),
+          ]}
+          onChoose={choice => {
+            if (choice === 'private') {
+              setShowOnlyPublic(false)
+            } else {
+              setNetworkFilterModes(previous => {
+                const next = { ...previous }
+                if (choice === 'only') {
+                  for (const [name, mode] of Object.entries(next)) {
+                    if (mode === 'pinned' || mode === 'focus') delete next[name]
+                  }
+                }
+                next[createdNetworkName] = choice === 'pin' ? 'pinned' : 'focus'
+                return next
+              })
+            }
+          }}
+          onCancel={() => setCreatedEventVisibility(null)}
+          cancelText="Keep current view"
+        />
       )}
 
       {/* Import Modal */}
       {showImportModal && (
         <Dialog
           open
-          onClose={() => setShowImportModal(false)}
+          onClose={() => {
+            if (importType === 'discord') returnToImportSources()
+            else setShowImportModal(false)
+          }}
           title="Import Events"
           kind="focusModal"
           size="lg"
           showCloseButton
         >
 
-            {!importType ? (
+            {importType === 'discord' ? (
+              <div className="space-y-3">
+                <DiscordEventImport onImported={fetchEvents} initialGuildId={calendarSources.find(source => source.id === importSourceId)?.discord_guild_id ?? undefined} />
+              </div>
+            ) : !importType ? (
               <div className="space-y-3">
                 <p className="text-sm text-muted-foreground mb-3">
                   Choose a source to import events into Your Event Calendar.
                 </p>
+
+                <Button ref={importDiscordButtonRef} emphasis="outline" onClick={() => { setImportSourceId(''); setImportType('discord') }}>Import from Discord</Button>
 
                 {/* Calendar Sources */}
                 <div>
                   <h3 className="text-sm font-semibold mb-2">Connected Calendars</h3>
                   {sourcesLoading ? (
                     <div className="text-sm text-muted-foreground">Loading...</div>
-                  ) : calendarSources.length === 0 ? (
+                  ) : !calendarSources.some(src => src.source_type !== 'discord_events' || src.is_active) ? (
                     <p className="text-xs text-muted-foreground p-3 bg-muted/50 rounded-md">
                       No calendar sources connected. Connect Google Calendar or add a public calendar URL in Settings → Calendar.
                     </p>
                   ) : (
                     <div className="space-y-1.5">
-                      {calendarSources.map(src => (
+                      {calendarSources.filter(src => src.source_type !== 'discord_events' || src.is_active).map(src => (
                         <button
                           key={src.id}
-                          onClick={() => { setImportType('calendar_source'); setImportSourceId(src.id) }}
+                          onClick={() => { setImportType(src.source_type === 'discord_events' ? 'discord' : 'calendar_source'); setImportSourceId(src.id) }}
                           className="w-full flex items-center gap-2.5 p-2.5 rounded-md border border-border hover:bg-accent/50 transition-colors text-left"
                         >
                           <div className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: src.color }} />
                           <div className="flex-1 min-w-0">
                             <div className="text-sm font-medium truncate">{src.display_name}</div>
                             <div className="text-xs text-muted-foreground">
-                              {src.source_type === 'google_oauth' ? src.google_email : 'Public URL'}
+                              {src.source_type === 'google_oauth' ? src.google_email : src.source_type === 'discord_events' ? 'Discord server' : 'Public URL'}
                             </div>
                           </div>
                           <Download className="w-4 h-4 text-muted-foreground shrink-0" />

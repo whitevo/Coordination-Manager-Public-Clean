@@ -1,9 +1,9 @@
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
-const { mockTheme } = vi.hoisted(() => ({
+const { mockTheme, mockAuth } = vi.hoisted(() => ({
   mockTheme: {
     mode: 'dark' as 'light' | 'dark',
     isDark: true,
@@ -19,18 +19,29 @@ const { mockTheme } = vi.hoisted(() => ({
     showNavThemeToggle: true,
     setShowNavThemeToggle: vi.fn(),
   },
+  mockAuth: {
+    user: {
+      id: 'user-1',
+      roles: [] as string[],
+      displayName: 'Robin',
+      email: 'robin@example.test',
+      themePreferences: null as { aiSettings?: { sentimentToolEnabled?: boolean } } | null,
+    },
+    isTraveler: false,
+    refreshProfile: vi.fn(),
+  },
 }))
 
 vi.mock('../../contexts/AuthContext', () => ({
   useAuth: () => ({
-    user: { id: 'user-1', roles: [], displayName: 'Robin', email: 'robin@example.test' },
-    session: null,
+    user: mockAuth.user,
+    session: { access_token: 'test-access-token' },
     logout: vi.fn(),
-    isTraveler: false,
+    isTraveler: mockAuth.isTraveler,
     isCardano: false,
     isAuthenticated: true,
     isLoading: false,
-    refreshProfile: vi.fn(),
+    refreshProfile: mockAuth.refreshProfile,
   }),
 }))
 
@@ -54,10 +65,13 @@ vi.mock('../../lib/api-client', () => ({
 }))
 
 import SettingsPage from '../SettingsPage'
+import { apiClient } from '../../lib/api-client'
 
 beforeEach(() => {
   vi.clearAllMocks()
   mockTheme.showNavThemeToggle = true
+  mockAuth.user.themePreferences = null
+  mockAuth.isTraveler = false
   Object.defineProperty(window, 'scrollTo', { configurable: true, value: vi.fn() })
   vi.stubGlobal('IntersectionObserver', class {
     observe() {}
@@ -86,6 +100,34 @@ describe('SettingsPage Appearance theme mode', { timeout: 15000 }, () => {
     expect(screen.getByRole('button', { name: 'Light' })).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByRole('button', { name: 'Dark' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.queryByRole('button', { name: 'System' })).toBeNull()
+  })
+
+  it('defaults the Oversight switch on and persists a user opt-out', async () => {
+    renderAt('/settings?tab=profile')
+    const oversightSwitch = screen.getByRole('switch', { name: 'Oversight role' })
+    expect(oversightSwitch).toBeChecked()
+
+    vi.mocked(apiClient.put).mockClear()
+    fireEvent.click(oversightSwitch)
+
+    expect(oversightSwitch).not.toBeChecked()
+    await waitFor(() => {
+      expect(apiClient.put).toHaveBeenCalledWith(
+        '/api/auth/profile',
+        expect.objectContaining({
+          themePreferences: expect.objectContaining({
+            aiSettings: expect.objectContaining({ sentimentToolEnabled: false }),
+          }),
+        }),
+        expect.any(Object)
+      )
+    })
+  })
+
+  it('keeps a previously saved Oversight opt-out off', () => {
+    mockAuth.user.themePreferences = { aiSettings: { sentimentToolEnabled: false } }
+    renderAt('/settings?tab=profile')
+    expect(screen.getByRole('switch', { name: 'Oversight role' })).not.toBeChecked()
   })
 
   it('scrolls to and focuses the Theme mode section from the nav deep link', () => {

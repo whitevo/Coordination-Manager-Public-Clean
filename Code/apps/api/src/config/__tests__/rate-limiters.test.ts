@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import type express from 'express'
-import { getRateLimitKey, logRateLimitHit } from '../rate-limiters.js'
+import express from 'express'
+import request from 'supertest'
+import { getRateLimitKey, logRateLimitHit, registerRateLimiters } from '../rate-limiters.js'
 
 function createRequest(overrides?: {
   remoteAddress?: string | null
@@ -60,5 +61,19 @@ describe('logRateLimitHit', () => {
 
     expect(warn).toHaveBeenCalledWith('[rate-limit] Too many requests key=203.0.113.9 POST /api/x injected')
     warn.mockRestore()
+  })
+
+  describe('public oversight rate limiting', () => {
+    it('limits aggregate reads to 120 requests per client per window', async () => {
+      const app = express()
+      registerRateLimiters({ app, skipLocalhost: () => false })
+      app.get('/api/oversight/health-signals', (_req, res) => { res.json({}) })
+      for (let index = 0; index < 120; index++) {
+        expect((await request(app).get('/api/oversight/health-signals')).status).toBe(200)
+      }
+      const limited = await request(app).get('/api/oversight/health-signals')
+      expect(limited.status).toBe(429)
+      expect(limited.body.error).toContain('oversight')
+    })
   })
 })

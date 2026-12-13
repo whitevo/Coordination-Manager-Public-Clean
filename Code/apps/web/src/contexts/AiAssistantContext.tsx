@@ -1,7 +1,24 @@
 import { createContext, useContext, useState, useCallback, useMemo, type ReactNode } from 'react'
 import type { AiEvaluation, AiRetryRequest } from '../lib/ai-evaluation'
+import type { AiReplayRequest } from '../lib/ai-feedback-replay'
 
 // ── Types ───────────────────────────────────────────────────────────────────────
+
+/**
+ * A button under an assistant reply. `to` navigates; `sendPrompt` posts a
+ * follow-up message; `applyProposal` approves a server-signed settings proposal
+ * (the token); `dismissProposal` discards one without changing anything.
+ */
+export interface AiAssistantCta {
+  label: string
+  to?: string
+  retryPrompt?: string
+  prefillPrompt?: string
+  autoSubmitCalendarHandoff?: boolean
+  sendPrompt?: string
+  applyProposal?: string
+  dismissProposal?: boolean
+}
 
 export interface AiPageContext {
   /** Display name shown in panel header subtitle */
@@ -29,7 +46,7 @@ export interface AiPageContext {
     remaining?: number
     limit?: number
     cta?: { label: string; to: string }
-    ctas?: Array<{ label: string; to: string; retryPrompt?: string }>
+    ctas?: AiAssistantCta[]
     quotaConsumed?: boolean
     evaluation?: AiEvaluation
     retryToken?: string
@@ -44,6 +61,8 @@ interface AiAssistantContextValue {
   /** When set, the AI assistant renders into this element instead of its default right position. */
   assistantHost: HTMLElement | null
   setAssistantHost: (element: HTMLElement | null) => void
+  replay: AiReplayRequest | null
+  setReplay: (request: AiReplayRequest | null) => void
 }
 
 // ── Context ─────────────────────────────────────────────────────────────────────
@@ -53,6 +72,8 @@ const AiAssistantContext = createContext<AiAssistantContextValue>({
   setPageContext: () => {},
   assistantHost: null,
   setAssistantHost: () => {},
+  replay: null,
+  setReplay: () => {},
 })
 
 // ── Provider ────────────────────────────────────────────────────────────────────
@@ -60,6 +81,7 @@ const AiAssistantContext = createContext<AiAssistantContextValue>({
 export function AiAssistantProvider({ children }: { children: ReactNode }) {
   const [pageContext, setPageContextRaw] = useState<AiPageContext | null>(null)
   const [assistantHost, setAssistantHostRaw] = useState<HTMLElement | null>(null)
+  const [replay, setReplay] = useState<AiReplayRequest | null>(null)
 
   const setPageContext = useCallback((ctx: AiPageContext | null) => {
     setPageContextRaw(ctx)
@@ -70,8 +92,8 @@ export function AiAssistantProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const value = useMemo(
-    () => ({ pageContext, setPageContext, assistantHost, setAssistantHost }),
-    [pageContext, setPageContext, assistantHost, setAssistantHost],
+    () => ({ pageContext, setPageContext, assistantHost, setAssistantHost, replay, setReplay }),
+    [pageContext, setPageContext, assistantHost, setAssistantHost, replay],
   )
 
   return (

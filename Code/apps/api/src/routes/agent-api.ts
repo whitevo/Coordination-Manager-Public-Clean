@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express'
 import { supabaseAdmin } from '../supabaseClient.js'
 import { sanitizeString, safeErrorMessage } from '../middleware/validation.js'
 import { notifyParticipationChange } from '../services/calendar-notifications.js'
+import { CALENDAR_FORMAT_CHANGED_MESSAGE, isSlotFormatConflict, slotFormatForConfig } from '../services/calendar-format.js'
 
 const router: ReturnType<typeof Router> = Router()
 
@@ -314,6 +315,7 @@ router.post('/calendars/:hash/availability', requireScope('write:calendars'), as
           calendar_id: calendar.id,
           username: cleanUsername,
           time_slots,
+          slot_format: slotFormatForConfig(calendar.config),
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'calendar_id,username' },
@@ -321,7 +323,12 @@ router.post('/calendars/:hash/availability', requireScope('write:calendars'), as
       .select()
       .single()
 
-    if (error) return res.status(400).json({ error: safeErrorMessage(error) })
+    if (error) {
+      if (isSlotFormatConflict(error)) {
+        return res.status(409).json({ error: 'CALENDAR_FORMAT_CHANGED', message: CALENDAR_FORMAT_CHANGED_MESSAGE, statusCode: 409 })
+      }
+      return res.status(400).json({ error: safeErrorMessage(error) })
+    }
 
     notifyParticipationChange({
       calendar,

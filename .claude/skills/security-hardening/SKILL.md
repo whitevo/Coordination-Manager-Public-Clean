@@ -58,7 +58,7 @@ scenarios. Baseline rules (RLS everywhere, sanitize helpers, no secrets in logs)
      protected-URL file list, NanoID note, and WebSocket rules: read
      `references/code-hardening-details.md`.
 3. **Open-source preparation.** Follow `references/open-source-checklist.md`:
-   1. `gitleaks detect` on full repo history -- must return zero findings
+   1. `gitleaks detect --redact` on full repo history -- must return zero findings
    2. Scrub real URLs, project IDs, hardcoded secrets from docs
    3. Enable GitHub Secret Scanning + Push Protection + Dependabot
    4. Verify `SECURITY.md` and `LICENSE` exist

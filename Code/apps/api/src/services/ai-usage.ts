@@ -18,7 +18,7 @@ export type AccountTier = 'traveler' | 'verified' | 'admin'
 // budget is intentionally much larger than interactive chat.
 // Mailbox draft: AI-generated reply drafts, either from the automation
 // "Prompt internal AI assistant" action or the manual compose-panel assist
-// button. Always saved as a mail_drafts row for human review -- never sent
+// button, and tag-configured Time Item descriptions. Never sends email
 // automatically. Costs more tokens than an assessment call, so the budget
 // sits between chat and mailbox_assessment.
 const DAILY_LIMITS: Record<AiUsageCategory, Record<AccountTier, number>> = {

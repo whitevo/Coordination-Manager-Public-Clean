@@ -11,16 +11,54 @@ baseline over an existing production database as an upgrade procedure.
 
 - `000_full_schema.sql` -- idempotent core baseline. Feature files supply additional schemas and later changes.
 
-## Active Forward Migration
+## Active Forward Migrations
+
+- `055_ai_feedback_group_merge.sql` -- allows merging a main AI feedback item and its linked entries into another active main item atomically. Linked statuses are preserved until the new main is closed. Included in the feedback baseline; apply after 051 before using group merges. Run `../tests/ai-feedback-workflow.sql` on a disposable database.
+
+- `054_mailbox_time_items.sql` -- durable, service-only email/tag Time Item actions, enqueue trigger, exclusive creation claims, and atomic event completion. Requires mailbox and time-and-calendar schemas. Apply before deploying tag-triggered creation; existing tags are not backfilled. Included in the mailbox baseline. Run `../tests/mailbox-time-items.sql` on a disposable database.
+
+- `053_ai_feedback_page_size.sql` -- saves the AI feedback page size per account. Included in the feedback baseline; apply before deploying the updated API.
+
+- `052_ai_feedback_replay_source.sql` -- records the originating path and AI surface for new feedback. Existing feedback has no recoverable source and remains unchanged. Included in the feedback baseline; apply before deploying replay-aware API and web clients. Run `../tests/ai-feedback-replay-source.sql` on a disposable database.
+
+- `051_ai_feedback_workflow.sql` -- adds the AI feedback merge relationship, new statuses, separate ordering preference, and atomic status propagation. Existing Reviewed entries become Open. Deleting a main item unlinks its entries and reopens those still marked Merged. Included in the feedback baseline; apply before deploying the API. Run `../tests/ai-feedback-workflow.sql` on a disposable database.
+
+- `050_calendar_availability_format.sql` -- atomic calendar type changes (Any Week <-> Dates). Adds `availability.slot_format`, the `change_calendar_slot_format` RPC (service role only) that converts every participant's availability in the same transaction as the config change, and triggers that make availability writes wait for an in-flight conversion and reject writes computed for the previous type (SQLSTATE `CM409`). Included in the core baseline; requires only the core schema. Apply before deploying the API that calls the RPC. Existing rows keep `slot_format` NULL and stay writable.
+  Run `../tests/calendar-availability-format.sql` on a disposable database to check both conversion directions, stale-request rejection, the write guard, privileges, and both concurrency orders (uses `dblink`).
+
+- `049_discord_occurrence_exports.sql` -- apply after 048 and before deploying occurrence-aware Discord export. Included in the integrations baseline; requires the time-and-calendar schema. Existing export reservations retain the original occurrence.
+  Run `../tests/discord-occurrence-exports.sql` on a disposable database to check splitting, stale-edit rejection, access controls, and per-occurrence reservations.
+
+- `048_discord_event_guild_cache.sql` -- cache the last verified Discord event server list per integration for quick display. Apply after 047 before deploying the updated API.
+- `047_discord_default_duration.sql` -- add the per-user default duration for Discord events without an end time (60 minutes by default). Apply after 046 before deploying the updated API.
+- `046_discord_calendar_sources.sql` -- enable Discord server calendar sources, per-event duration settings, and Discord source types for imported events and sync preferences. Apply after 045 before deploying the updated API and web app.
+- `045_discord_event_exports.sql` -- reserve and remember manual Discord event exports to prevent concurrent/repeated creation. Service-role-only, included in the integrations baseline. Apply before enabling Discord event export on an existing installation. Requires the core schema only.
+
+After applying 045 to a disposable database, run
+`../tests/discord-event-exports.sql` to verify direct client access is denied
+and service-role privileges are present. The test refuses deployed databases
+and rolls back its work. A pending export row with a null `discord_event_id`
+must not be deleted to retry blindly: an administrator must first check the
+target Discord server for a completed creation, then record its ID or remove
+the reservation only after establishing that no Discord event was created.
 
 - `041_deny_direct_user_calendar_access.sql` -- revoke direct client writes to user profiles and direct Data API access to availability/meetings. The security feature baseline includes the same hardening for fresh installs and repeated baseline runs. Apply this migration to existing installations after their previously applied upgrades; it remains active and must not be moved to `archive/`.
+- `042_guardian_image_spam.sql` -- add the per-server, default-off duplicate-image spam toggle and timeout duration. Included in the Guardian feature baseline for fresh installs. Existing Guardian installations must apply this migration before deploying the updated API and bot.
+- `043_guardian_image_spam_rule_group.sql` -- seed the dedicated image spam system rule group and associate existing image spam flags/actions with it without changing their outcomes. Apply after 042 and before deploying the updated bot/API. Included in the Guardian feature baseline; no regex rules are added.
+- `044_data_submissions.sql` -- add the service-role-only `data_submissions` table for schema-checked JSON submissions from external sites (Swarm Archive timeline change sets) and the admin Submissions review page. Included in the feedback feature baseline. Existing installations must apply it before deploying the `/api/submissions` routes. Independent of 041-043.
+
+After applying the Guardian baseline or migrations 042 and 043 to a disposable test
+database, `../tests/guardian-image-spam.sql` checks the default-off toggle,
+timeout bounds, non-null setting, retained config RLS, and repeatable system
+group backfill without altering historical outcomes. It refuses to run on
+a deployed database; use `guardian_test`, `cm_fresh_smoke`, or `cm_upgrade_smoke`.
 
 ## Feature Files
 
 - `000_feature-agent-platform.sql` -- agent API keys and quota/ethics controls
 - `000_feature-announcements-and-comms.sql` -- announcements, DM subscriptions, email contacts, SMTP, invite flows
 - `000_feature-discord-guardian.sql` -- guardian moderation schema and operational state tables
-- `000_feature-feedback.sql` -- feedback domain, responses, sentiment, attachments
+- `000_feature-feedback.sql` -- feedback domain, responses, sentiment, attachments, external data submissions (044)
 - `000_feature-integrations.sql` -- third-party integrations (Luma, Zoom, embed behavior)
 - `000_feature-mailbox.sql` -- mailbox accounts, normalized messages/threads, contacts, rules, AI artifacts, and audit trails
 - `000_feature-maintenance-and-seeding.sql` -- cleanup, compatibility, polling, seed/maintenance migrations
@@ -36,6 +74,7 @@ baseline over an existing production database as an upgrade procedure.
 - Discord Guardian app -> `000_feature-discord-guardian.sql`
 - Announcements and DM calendar subscriptions -> `000_feature-announcements-and-comms.sql`
 - Feedback pages and agent feedback -> `000_feature-feedback.sql`
+- Admin Submissions page (external data submissions) -> `000_feature-feedback.sql`
 - Security/RLS hardening -> `000_feature-security.sql`
 
 ## Fresh-install order
@@ -79,8 +118,9 @@ active migration 041 twice to a separate disposable database. Catalog
 fingerprints detect schema drift on the repeat pass. The user/calendar security
 regression test proves client-role escalation and direct calendar data access
 are blocked while service-role API operations remain available. It also checks
-archive hashes against the original Git blobs. This is a PostgreSQL smoke test
-with minimal local `auth`/role shims;
+AI feedback group/replay workflows and mailbox Time Item creation against the
+fresh baseline, plus archive hashes against the original Git blobs. This is a
+PostgreSQL smoke test with minimal local `auth`/role shims;
 it does not emulate Supabase services or prove application behavior on a live
 Supabase project.
 
@@ -157,7 +197,12 @@ in the unchanged archived upgrade; never use a baseline as its substitute:
   calendar raw text, sync options/backoff, threading/settings options, and
   action-event foundation. The baseline also includes the missing contact
   details/frequency, archived-message index, notification settings/watermark,
-  primary-account data migration, quick-sync fields, and import action checks.
+  primary-account data migration, quick-sync fields, import action checks, and
+  active migration 054's service-only Time Item action table and RPCs.
+- Feedback (`000_feature-feedback.sql`): 044 data submissions and active
+  migrations 051-053 and 055 for AI feedback status groups, replay metadata,
+  page-size preferences, and group-merge propagation. Apply 055 after 051 to
+  existing installations.
 - Security (`000_feature-security.sql`): 019 optimized RLS policies and 029
   database-advisor hardening, ordered after the mailbox primary-account
   function; the latter remains transactional and requires database-owner

@@ -3,6 +3,7 @@ import { createRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import GuardianTimeSeries from '../GuardianTimeSeries'
 import GuardianActionTimeSeries from '../GuardianActionTimeSeries'
+import { formatLabel } from '../../lib/guardian-chart-format'
 
 const mockGet = vi.hoisted(() => vi.fn())
 vi.mock('../../lib/api-client', () => ({ apiClient: { get: mockGet } }))
@@ -60,5 +61,18 @@ describe('Guardian chart date filters', () => {
     expect(request.pathname).toBe(endpoint)
     expect(request.searchParams.get('since')).toBe(new Date(2026, 9, 12).toISOString())
     expect(request.searchParams.get('until')).toBe(new Date(2026, 9, 26, 0, 2).toISOString())
+  })
+})
+
+describe('Guardian chart bucket labels', () => {
+  it('formats full ISO bucket instants in the local timezone', () => {
+    // Local midnight Nov 2 as a UTC instant -- the sliced-UTC-date labels
+    // previously rendered this up to two days behind.
+    const dailyBucket = new Date(2026, 10, 2).toISOString()
+    expect(formatLabel(dailyBucket, 'daily')).toBe('Nov 2')
+
+    const hourlyBucket = new Date(2026, 10, 2, 14, 0).toISOString()
+    expect(formatLabel(hourlyBucket, 'hourly')).toBe('2:00 PM')
+    expect(formatLabel(hourlyBucket, 'multi-hour')).toBe('Nov 2 2:00 PM')
   })
 })

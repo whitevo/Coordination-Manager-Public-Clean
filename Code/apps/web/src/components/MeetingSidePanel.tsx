@@ -19,6 +19,8 @@ import { Disclosure } from './ui/Disclosure'
 import { IconButton } from './ui/IconButton'
 import { SegmentedControl } from './ui/SegmentedControl'
 import { ToggleButton } from './ui/ToggleButton'
+import { DiscordMeetingLinkPicker } from '@/components/discord-meeting-link-picker'
+import { discordChannelFromLink } from '@/lib/discord-events'
 
 // Removed standalone formatTimeWithPeriod -- uses formatUtcTimeWithPeriodInTimezone via hook
 
@@ -123,6 +125,7 @@ export default function MeetingSidePanel({
   const [localRecurrenceRule, setLocalRecurrenceRule] = useState<RecurrenceRule>(recurrenceRule)
   const [localLink, setLocalLink] = useState(meetingLink)
   const [localDescription, setLocalDescription] = useState(description)
+  const [showDiscordPicker, setShowDiscordPicker] = useState(false)
   const [detailsHeightPx, setDetailsHeightPx] = useState<number>(loadCachedDetailsHeight)
   const [showRecurrence, setShowRecurrence] = useState(recurrenceRule.type !== 'none')
   const detailsTextareaRef = useRef<HTMLTextAreaElement>(null)
@@ -204,6 +207,7 @@ export default function MeetingSidePanel({
     setLocalLink(meetingLink)
     setMeetLinkGeneratedHere(false)
     setLocalDescription(description)
+    setShowDiscordPicker(false)
     setShowRecurrence(recurrenceRule.type !== 'none')
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally re-sync local state when the selected meeting is opened
   }, [cellId, isOpen])
@@ -797,6 +801,16 @@ export default function MeetingSidePanel({
           {/* Link generation buttons */}
           <div className="space-y-2 mt-2">
             <p className="text-[11px] font-medium text-muted-foreground">Create a link with:</p>
+            {isAuthenticated && (
+              <div className="space-y-2">
+                <Button emphasis="outline" size="compact" fullWidth icon={<LinkIcon className="w-3 h-3" />} onClick={() => setShowDiscordPicker(value => !value)}>
+                  Discord
+                  <ChevronDown className={`w-3 h-3 ml-auto transition-transform ${showDiscordPicker ? 'rotate-180' : ''}`} />
+                </Button>
+                {!showDiscordPicker && discordChannelFromLink(localLink) && <p className="text-xs text-warning">Discord channel attendees may need a server invite. Open Discord to add one to the details.</p>}
+                {showDiscordPicker && <DiscordMeetingLinkPicker link={localLink} onLinkChange={link => { setLocalLink(link); setMeetLinkGeneratedHere(false) }} onDescriptionChange={setLocalDescription} />}
+              </div>
+            )}
 
             {/* Google Meet */}
             <div className="space-y-1">

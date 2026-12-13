@@ -1,12 +1,14 @@
 import '@testing-library/jest-dom/vitest'
 import type { ReactNode } from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
 import CalendarPage from '../CalendarPage'
 import { apiClient, dedupedGet } from '../../lib/api-client'
 import { getCalendarBusyColors } from '../../lib/calendar-busy-overlay'
 import { MOBILE_NAVIGATION_PANEL_DISMISS_EVENT } from '../../hooks/use-mobile-navigation-panel-dismiss'
+import type { AiPageContext } from '../../contexts/AiAssistantContext'
+import { CALENDAR_HANDOFF_APPROVED_EVENT } from '../../lib/ai-calendar-handoff'
 
 const mockUseAuth = vi.fn()
 const mockUseTheme = vi.fn()
@@ -113,7 +115,8 @@ vi.mock('../../lib/timezone-data', async importOriginal => ({
   formatUtcTime24InTimezone: (value: string) => value,
 }))
 
-vi.mock('../../lib/calendar-utils', () => ({
+vi.mock('../../lib/calendar-utils', async importOriginal => ({
+  ...await importOriginal<typeof import('../../lib/calendar-utils')>(),
   isSafeUrl: () => true,
   resolveMeetingTitle: ({ title, calendarTitle }: { title?: string; calendarTitle?: string }) => {
     const trimmedTitle = (title || '').trim()
@@ -130,12 +133,14 @@ function mockCalendarResponse(options?: {
   customEndDate?: string
   busyDays?: string[]
   googleSource?: boolean
+  canEdit?: boolean
+  discordSources?: Array<{ id: string; display_name: string; is_active: boolean; discord_guild_id?: string }>
   availability?: Array<{
     username: string
     time_slots: string[]
   }>
   meetings?: Array<{
-    id: string
+    id?: string
     time_slots: string[]
     meeting_link?: string
     description?: string
@@ -158,8 +163,8 @@ function mockCalendarResponse(options?: {
           visibility: 'unlisted',
           created_by: 'owner@example.com',
           creator_display_name: 'Owner',
-          is_owner: true,
-          has_edit_permission: true,
+          is_owner: options?.canEdit !== false,
+          has_edit_permission: options?.canEdit !== false,
           permissions: { canEdit: [] },
           config: {
             eventName: 'Team Calendar',
@@ -186,7 +191,7 @@ function mockCalendarResponse(options?: {
     }
 
     if (url === '/api/calendar-sources') {
-      return { data: { sources: options?.googleSource ? [{
+      return { data: { sources: [...(options?.googleSource ? [{
         id: 'google-1',
         source_type: 'google_oauth',
         google_email: 'user@example.com',
@@ -194,7 +199,9 @@ function mockCalendarResponse(options?: {
         display_name: 'Google Work',
         color: '#0EA5E9',
         is_active: true,
-      }] : [] } }
+      }] : []), ...(options?.discordSources ?? []).map(source => ({
+        ...source, source_type: 'discord_events', google_email: null, public_url: null, color: '#123456',
+      }))] } }
     }
 
     if (url === '/api/time-management/modes') {
@@ -316,6 +323,281 @@ describe('CalendarPage Secret Swarm syncs', () => {
     vi.useRealTimers()
     vi.clearAllMocks()
     localStorage.clear()
+  })
+
+  it('keeps a weekday clarification without retrying and applies the dated follow-up to the draft', async () => {
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ data: {
+        changes: {}, needsClarification: true, explanation: 'What date range should this cover?', retryToken: 'retry-1',
+      } })
+      .mockResolvedValueOnce({ data: {
+        changes: {
+          startDate: '2026-11-02', endDate: '2026-11-15', skipDays: ['2026-11-03'],
+          startHour: 7, endHour: 14, timezone: 'UTC', hideDateNumbers: false,
+        },
+        weekdaysOnly: true,
+        groupReasons: { availabilityRange: 'Set the range and skipped weekends.', calendarParams: 'Set 7 to 14 UTC.' },
+      } })
+      .mockResolvedValueOnce({ data: { changes: {}, explanation: 'Current settings.' } })
+      .mockResolvedValueOnce({ data: {
+        changes: { startHour: 9 }, needsClarification: true, explanation: 'Which hours?',
+        groupReasons: { calendarParams: 'Set 9 AM.' },
+      } })
+      .mockResolvedValueOnce({ data: { changes: {}, explanation: 'Current settings.' } })
+    render(
+      <MemoryRouter initialEntries={['/calendar']}>
+        <Routes><Route path="/calendar" element={<CalendarPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    await flushMicrotasks()
+
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Calendar Assistant')
+    if (!context) throw new Error('Expected calendar assistant context')
+
+    let firstResult: Awaited<ReturnType<AiPageContext['onSubmit']>> | undefined
+    await act(async () => {
+      firstResult = await context.onSubmit('Create a calendar 7 to 14 UTC Monday to Friday', [])
+    })
+
+    expect(firstResult).toMatchObject({
+      message: 'What date range should this cover?',
+      evaluation: { ok: true },
+    })
+
+    const history: NonNullable<Parameters<AiPageContext['onSubmit']>[1]> = [
+      { role: 'user', content: 'Create a calendar 7 to 14 UTC Monday to Friday' },
+      { role: 'assistant', content: 'What date range should this cover?' },
+    ]
+    await act(async () => {
+      await context.onSubmit('November 2 through November 15, 2026', history)
+    })
+    expect(vi.mocked(apiClient.post).mock.calls[1][1]).toMatchObject({ history })
+
+    await act(async () => {
+      await context.onSubmit('Show current settings', [])
+    })
+    expect(vi.mocked(apiClient.post).mock.calls[2][1]).toMatchObject({
+      currentConfig: {
+        startDate: '2026-11-02', endDate: '2026-11-15',
+        skipDays: ['2026-11-03', '2026-11-07', '2026-11-08', '2026-11-14', '2026-11-15'],
+        startHour: 7, endHour: 14, hideDateNumbers: false,
+      },
+    })
+    expect(mockSetPrimaryTimezone).toHaveBeenCalledWith('UTC', { persist: false })
+
+    let conflictingResult: Awaited<ReturnType<AiPageContext['onSubmit']>> | undefined
+    await act(async () => {
+      conflictingResult = await context.onSubmit('Change the hours', [])
+    })
+    expect(conflictingResult).toMatchObject({
+      message: 'Which hours?',
+      evaluation: { ok: false, issues: ['The assistant requested clarification but also returned changes; none were applied.'] },
+    })
+    await act(async () => {
+      await context.onSubmit('Show current settings', [])
+    })
+    expect(vi.mocked(apiClient.post).mock.calls[4][1]).toMatchObject({ currentConfig: { startHour: 7 } })
+  })
+
+  it('prepares the existing dated range, weekday skips and UTC hours without changing account timezone', async () => {
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'))
+    mockPrimaryTimezone = 'Europe/Tallinn'
+    const updateProfile = vi.fn()
+    mockUseAuth.mockReturnValue({
+      user: { id: 'user-1', email: 'user@example.com', timezone: 'Europe/Tallinn' },
+      isAuthenticated: true, isTraveler: false, isCardano: false, updateProfile,
+    })
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ data: {
+        changes: { eventName: 'Coordination Calendar', startHour: 7, endHour: 14, timezone: 'UTC' },
+        weekdaysOnly: true,
+        groupReasons: {
+          nameVisibility: 'Suggested title; please review it.',
+          availabilityRange: 'Using December 14-19 and excluding Saturday.',
+          calendarParams: 'Set 7 AM to 2 PM UTC.',
+        },
+      } })
+      .mockResolvedValueOnce({ data: { changes: {}, explanation: 'Current settings.' } })
+    const width = vi.spyOn(window.screen, 'width', 'get').mockReturnValue(1920)
+    const height = vi.spyOn(window.screen, 'height', 'get').mockReturnValue(1080)
+    const { container } = render(
+      <MemoryRouter initialEntries={['/calendar']}>
+        <Routes><Route path="/calendar" element={<CalendarPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    width.mockRestore()
+    height.mockRestore()
+    await flushMicrotasks()
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Calendar Assistant')
+    if (!context) throw new Error('Expected calendar assistant context')
+    act(() => window.dispatchEvent(new Event(CALENDAR_HANDOFF_APPROVED_EVENT)))
+    await act(async () => { await context.onSubmit('Create a new Coordination Calendar between 7 UTC to 14 UTC from Monday to Friday', []) })
+    expect(container.querySelector<HTMLInputElement>('input[name="availabilityStartDate"]')?.value).toBe('2026-12-14')
+    expect(container.querySelector<HTMLInputElement>('input[name="availabilityEndDate"]')?.value).toBe('2026-12-19')
+    expect(screen.getByDisplayValue('Coordination Calendar')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Skipped' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Create Coordination Calendar' }).parentElement).toHaveClass('ring-feature-ai', 'motion-reduce:animate-none')
+    expect(mockSetPrimaryTimezone).toHaveBeenCalledWith('UTC', { persist: false })
+    expect(updateProfile).not.toHaveBeenCalled()
+    await act(async () => { await context.onSubmit('Show current settings', []) })
+    expect(vi.mocked(apiClient.post).mock.calls[1][1]).toMatchObject({
+      currentConfig: {
+        startDate: '2026-12-14', endDate: '2026-12-19',
+        startHour: 7, endHour: 14, skipDays: ['2026-12-19'],
+      },
+    })
+    expect(apiClient.post).not.toHaveBeenCalledWith('/api/calendars', expect.anything())
+  })
+
+  it('does not claim to configure weekday skips in Any Week mode', async () => {
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: {
+      changes: { startHour: 7, endHour: 14 },
+      weekdaysOnly: true,
+      groupReasons: { availabilityRange: 'Weekends excluded.' },
+    } })
+    render(
+      <MemoryRouter initialEntries={['/calendar']}>
+        <Routes><Route path="/calendar" element={<CalendarPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    await flushMicrotasks()
+    fireEvent.click(screen.getByRole('button', { name: 'Any Week' }))
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Calendar Assistant')
+    if (!context) throw new Error('Expected calendar assistant context')
+    let result: Awaited<ReturnType<AiPageContext['onSubmit']>> | undefined
+    await act(async () => { result = await context.onSubmit('Use weekdays from 7 to 14 UTC', []) })
+    expect(result?.message).toContain('no changes were applied')
+    expect(screen.queryByText('Weekends excluded.')).not.toBeInTheDocument()
+    expect(mockSetPrimaryTimezone).not.toHaveBeenCalled()
+  })
+
+  it('restores a prepared calendar after sign-in without overwriting its hours or timezone', async () => {
+    localStorage.setItem('userCalendarSettings', JSON.stringify({ startHour: 0, endHour: 24 }))
+    localStorage.setItem('pendingCalendarData', JSON.stringify({
+      eventName: 'Coordination Calendar', customStartDate: '2026-12-14', customEndDate: '2026-12-19',
+      startHour: 7, endHour: 14, skippedDays: ['2026-12-19'], selectedTimezone: 'UTC', hideDateNumbers: false,
+    }))
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { changes: {}, explanation: 'Current settings.' } })
+    render(
+      <MemoryRouter initialEntries={['/calendar']}>
+        <Routes><Route path="/calendar" element={<CalendarPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    await flushMicrotasks()
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Calendar Assistant')
+    if (!context) throw new Error('Expected calendar assistant context')
+    await act(async () => { await context.onSubmit('Show current settings', []) })
+    expect(vi.mocked(apiClient.post).mock.calls[0][1]).toMatchObject({
+      currentConfig: {
+        startDate: '2026-12-14', endDate: '2026-12-19', startHour: 7, endHour: 14,
+        eventName: 'Coordination Calendar', skipDays: ['2026-12-19'], hideDateNumbers: false,
+      },
+    })
+    expect(mockSetPrimaryTimezone).toHaveBeenCalledWith('UTC', { persist: false })
+    expect(localStorage.getItem('pendingCalendarData')).toBeNull()
+  })
+
+  it('preserves existing skipped dates while adding weekends for the current range', async () => {
+    localStorage.setItem('pendingCalendarData', JSON.stringify({
+      eventName: 'Team planning', customStartDate: '2026-11-02', customEndDate: '2026-11-15',
+      skippedDays: ['2026-11-03'],
+    }))
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ data: {
+        changes: { startHour: 7, endHour: 14, skipDays: [] }, weekdaysOnly: true,
+        groupReasons: { availabilityRange: 'Using the current range and skipping weekends.' },
+      } })
+      .mockResolvedValueOnce({ data: { changes: {}, explanation: 'Current settings.' } })
+    render(
+      <MemoryRouter initialEntries={['/calendar']}>
+        <Routes><Route path="/calendar" element={<CalendarPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    await flushMicrotasks()
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Calendar Assistant')
+    if (!context) throw new Error('Expected calendar assistant context')
+    await act(async () => { await context.onSubmit('Use weekdays from 7 to 14 UTC', []) })
+    await act(async () => { await context.onSubmit('Show current settings', []) })
+    expect(vi.mocked(apiClient.post).mock.calls[1][1]).toMatchObject({
+      currentConfig: { skipDays: ['2026-11-03', '2026-11-07', '2026-11-08', '2026-11-14', '2026-11-15'] },
+    })
+  })
+
+  it('highlights creation only after an approved calendar draft is configured', async () => {
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ data: {
+        changes: {}, needsClarification: true, explanation: 'What title and date range?',
+      } })
+      .mockResolvedValueOnce({ data: {
+        changes: {
+          eventName: 'Team planning', startDate: '2026-11-02', endDate: '2026-11-15',
+          skipDays: ['2026-11-07', '2026-11-08', '2026-11-14', '2026-11-15'],
+          startHour: 7, endHour: 14, timezone: 'UTC', hideDateNumbers: false,
+        },
+        groupReasons: { nameVisibility: 'Named the calendar.', availabilityRange: 'Skipped weekends.', calendarParams: 'Set hours.' },
+      } })
+    render(
+      <MemoryRouter initialEntries={['/calendar']}>
+        <Routes><Route path="/calendar" element={<CalendarPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    await flushMicrotasks()
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Calendar Assistant')
+    if (!context) throw new Error('Expected calendar assistant context')
+    act(() => window.dispatchEvent(new Event(CALENDAR_HANDOFF_APPROVED_EVENT)))
+    await act(async () => { await context.onSubmit('Create a Coordination Calendar 7 to 14 UTC Monday to Friday', []) })
+    expect(screen.queryByText(/Review the calendar details, then create it/)).not.toBeInTheDocument()
+    await act(async () => { await context.onSubmit('Team planning, November 2 to November 15, 2026', []) })
+    const button = screen.getByRole('button', { name: 'Create Coordination Calendar' })
+    expect(button).toBeEnabled()
+    expect(button.parentElement).toHaveClass('ring-feature-ai', 'motion-reduce:animate-none')
+    expect(screen.getByText(/Review the calendar details, then create it/)).toBeInTheDocument()
+    expect(apiClient.post).not.toHaveBeenCalledWith('/api/calendars', expect.anything())
+  })
+
+  it('offers a review-first handoff when the availability assistant redirects calendar creation', async () => {
+    renderCalendarPage()
+    await flushMicrotasks()
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: {
+      action: 'none',
+      explanation: 'Open the Calendar Assistant. [CREATE_CALENDAR_HANDOFF]',
+    } })
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Availability Assistant')
+    if (!context) throw new Error('Expected availability assistant context')
+    const prompt = 'Create a calendar 7 to 14 UTC Monday to Friday'
+    let result: Awaited<ReturnType<AiPageContext['onSubmit']>> | undefined
+    await act(async () => { result = await context.onSubmit(prompt, []) })
+    expect(result).toMatchObject({
+      message: 'Open the Calendar Assistant.',
+      action: 'none',
+      ctas: [
+        { label: 'Approve and prepare calendar', to: '/calendar', prefillPrompt: prompt, autoSubmitCalendarHandoff: true },
+        { label: 'Cancel', dismissProposal: true },
+      ],
+    })
+  })
+
+  it('intercepts an explicit new calendar request before changing availability', async () => {
+    renderCalendarPage()
+    await flushMicrotasks()
+    const context = mockSetPageContext.mock.calls.map(call => call[0] as AiPageContext | null)
+      .find(value => value?.pageName === 'Availability Assistant')
+    if (!context) throw new Error('Expected availability assistant context')
+    vi.mocked(apiClient.post).mockClear()
+    const prompt = 'Create a new shared Coordination Calendar from 7 to 14 UTC'
+    let result: Awaited<ReturnType<AiPageContext['onSubmit']>> | undefined
+    await act(async () => { result = await context.onSubmit(prompt, []) })
+    expect(result?.ctas?.[0]).toMatchObject({
+      label: 'Approve and prepare calendar', prefillPrompt: prompt, autoSubmitCalendarHandoff: true,
+    })
+    expect(apiClient.post).not.toHaveBeenCalled()
   })
 
   it('shows dated current and next-week timezone changes on Any Week load, mode switch, and reload', async () => {
@@ -473,7 +755,7 @@ describe('CalendarPage Secret Swarm syncs', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add' }))
     await flushMicrotasks()
     expect(apiClient.post).toHaveBeenCalledWith('/api/availability', {
-      calendar_hash: 'test-hash', username: 'Alex', time_slots: [cellId], mode: 'add',
+      calendar_hash: 'test-hash', username: 'Alex', time_slots: [cellId], mode: 'add', any_week: config.hideDateNumbers,
     })
     expect(cell).toHaveClass('bg-green-200')
     expect(nextCell).not.toHaveClass('bg-green-200')
@@ -497,7 +779,7 @@ describe('CalendarPage Secret Swarm syncs', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
     await flushMicrotasks()
     expect(apiClient.post).toHaveBeenLastCalledWith('/api/availability', {
-      calendar_hash: 'test-hash', username: 'Alex', time_slots: [], mode: 'remove',
+      calendar_hash: 'test-hash', username: 'Alex', time_slots: [], mode: 'remove', any_week: config.hideDateNumbers,
     })
     expect(reloadedCell).toHaveClass('bg-green-200')
 
@@ -506,9 +788,57 @@ describe('CalendarPage Secret Swarm syncs', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
     await flushMicrotasks()
     expect(apiClient.post).toHaveBeenLastCalledWith('/api/availability', {
-      calendar_hash: 'test-hash', username: 'Alex', time_slots: [savedCellId], mode: 'remove',
+      calendar_hash: 'test-hash', username: 'Alex', time_slots: [savedCellId], mode: 'remove', any_week: config.hideDateNumbers,
     })
     expect(reloadedCell).not.toHaveClass('bg-green-200')
+  })
+
+  it('reloads the calendar type and converted availability after an approved AI change', async () => {
+    mockCalendarResponse({ hideDateNumbers: false })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    expect(document.querySelector('[data-cell-id="2026-06-08_11:00"]')).not.toHaveClass('bg-green-200')
+
+    // The server converted Alex's dated slot to the canonical Any Week week.
+    mockCalendarResponse({ hideDateNumbers: true, availability: [{ username: 'Alex', time_slots: ['2026-06-01_11:00'] }] })
+    act(() => {
+      window.dispatchEvent(new CustomEvent('cm:ai-preference-applied', {
+        detail: { type: 'set_calendar_type', calendarHash: 'test-hash', anyWeek: true },
+      }))
+    })
+    await flushMicrotasks()
+    await flushMicrotasks()
+
+    expect(document.querySelector('[data-cell-id="2026-06-08_11:00"]')).toHaveClass('bg-green-200')
+  })
+
+  it('reloads instead of keeping an unsaved slot when the calendar type changed before saving', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    mockCalendarResponse({ hideDateNumbers: false })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    const cell = document.querySelector('[data-cell-id="2026-06-10_11:00"]')
+    if (!cell) throw new Error('Expected a selectable calendar slot')
+    fireEvent.change(screen.getByPlaceholderText('Enter your name...'), { target: { value: 'Alex' } })
+    fireEvent.pointerDown(cell, { pointerType: 'mouse', button: 0 })
+    fireEvent.pointerUp(cell, { pointerType: 'mouse', button: 0 })
+
+    mockCalendarResponse({ hideDateNumbers: true, availability: [{ username: 'Sam', time_slots: ['2026-06-01_09:00'] }] })
+    vi.mocked(apiClient.post).mockRejectedValue({
+      response: { status: 409, data: { error: 'CALENDAR_FORMAT_CHANGED', message: 'This calendar was switched between Any Week and Dates.' } },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await flushMicrotasks()
+
+    expect(mockShowToast).toHaveBeenCalledWith('This calendar was switched between Any Week and Dates.', 'error')
+    expect(alertSpy).not.toHaveBeenCalled()
+    expect(document.querySelector('[data-cell-id="2026-06-08_09:00"]')).toHaveClass('bg-green-200')
+    expect(document.querySelector('[data-cell-id="2026-06-10_11:00"]')).not.toHaveClass('bg-green-200')
+    alertSpy.mockRestore()
   })
 
   it.each([false, true])('removes one saved half-hour without removing its saved neighbor (weekly=%s)', async (hideDateNumbers) => {
@@ -530,7 +860,7 @@ describe('CalendarPage Secret Swarm syncs', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
     await flushMicrotasks()
     expect(apiClient.post).toHaveBeenCalledWith('/api/availability', {
-      calendar_hash: 'test-hash', username: 'Alex', time_slots: [`${savedDate}_11:30`], mode: 'remove',
+      calendar_hash: 'test-hash', username: 'Alex', time_slots: [`${savedDate}_11:30`], mode: 'remove', any_week: hideDateNumbers,
     })
     expect(first).toHaveClass('bg-green-200')
     expect(second).not.toHaveClass('bg-green-200')
@@ -556,7 +886,7 @@ describe('CalendarPage Secret Swarm syncs', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add' }))
     await flushMicrotasks()
     expect(apiClient.post).toHaveBeenCalledWith('/api/availability', {
-      calendar_hash: 'test-hash', username: 'Alex', time_slots: ['2026-06-10_11:00'], mode: 'add',
+      calendar_hash: 'test-hash', username: 'Alex', time_slots: ['2026-06-10_11:00'], mode: 'add', any_week: hideDateNumbers,
     })
     expect(first).toHaveClass('bg-green-200')
     expect(second).not.toHaveClass('bg-green-200')
@@ -925,6 +1255,160 @@ describe('CalendarPage Secret Swarm syncs', () => {
     expect(body).toHaveClass('min-h-0', 'overflow-y-auto', 'justify-center-safe')
     expect(body?.firstElementChild).toHaveClass('shrink-0')
     expect(body).toContainElement(screen.getByText('Google Calendar'))
+  })
+
+  it('lists only enabled Discord sources in calendar syncs', async () => {
+    mockCalendarResponse({ discordSources: [
+      { id: 'discord-on', display_name: 'Enabled Discord', is_active: true },
+      { id: 'discord-off', display_name: 'Disabled Discord', is_active: false },
+    ] })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await openCalendarSyncsPanel()
+    expect(screen.getByRole('checkbox', { name: /Enabled Discord/ })).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: /Enabled Discord/ })).not.toHaveAccessibleName(/Read-only/)
+    expect(screen.queryByRole('checkbox', { name: /Disabled Discord/ })).not.toBeInTheDocument()
+  })
+
+  it('exports selected meetings to Discord servers after recurring confirmation and supports partial retry', async () => {
+    const firstGuild = '123456789012345678'
+    const secondGuild = '323456789012345678'
+    const channel = '223456789012345678'
+    mockCalendarResponse({
+      discordSources: [
+        { id: 'discord-1', display_name: 'First Discord', is_active: true, discord_guild_id: firstGuild },
+        { id: 'discord-2', display_name: 'Second Discord', is_active: true, discord_guild_id: secondGuild },
+      ],
+      meetings: [
+        { id: 'meeting-1', title: 'Planning', time_slots: ['2026-06-10T13:00'], duration_minutes: 30, meeting_link: `https://discord.com/channels/${firstGuild}/${channel}`, recurrence_rule: { type: 'weekly', weekDays: [2], endType: 'never' } },
+        { id: 'meeting-2', title: 'Review', time_slots: ['2026-06-10T14:00'], duration_minutes: 30, meeting_link: 'https://meet.example.com/review' },
+      ],
+    })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await openCalendarSyncsPanel()
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Focus\b/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /^First Discord/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Second Discord/ }))
+    const planning = screen.getByRole('checkbox', { name: 'Select Planning for calendar export' })
+    const review = screen.getByRole('checkbox', { name: 'Select Review for calendar export' })
+    expect(within(planning.closest('[data-meeting-card]') as HTMLElement).queryByRole('button', { name: /Discord Events/ })).not.toBeInTheDocument()
+    fireEvent.click(planning)
+    fireEvent.click(review)
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ data: { alreadyExported: false } })
+      .mockRejectedValueOnce(new Error('Permission denied'))
+      .mockResolvedValueOnce({ data: { alreadyExported: false } })
+      .mockResolvedValueOnce({ data: { alreadyExported: false } })
+    fireEvent.click(screen.getByRole('button', { name: 'Export 2 to Calendar' }))
+    expect(apiClient.post).not.toHaveBeenCalledWith('/api/discord/events/export', expect.anything())
+    fireEvent.click(screen.getByRole('button', { name: 'Export saved occurrences' }))
+    await flushMicrotasks()
+    await flushMicrotasks()
+    expect(apiClient.post).toHaveBeenCalledWith('/api/discord/events/export', expect.objectContaining({
+      eventId: 'meeting-1', guildId: firstGuild, channelId: channel, singleOccurrence: true,
+    }))
+    expect(apiClient.post).toHaveBeenCalledWith('/api/discord/events/export', expect.objectContaining({
+      eventId: 'meeting-1', guildId: secondGuild, channelId: undefined, singleOccurrence: true,
+    }))
+    expect(apiClient.post).toHaveBeenCalledWith('/api/discord/events/export', expect.objectContaining({
+      eventId: 'meeting-2', guildId: firstGuild, channelId: undefined, singleOccurrence: false,
+    }))
+    expect(mockShowToast).toHaveBeenCalledWith(expect.stringContaining('Permission denied'), 'error')
+    expect(planning).toBeChecked()
+    expect(review).toBeChecked()
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ data: { alreadyExported: true } })
+      .mockResolvedValueOnce({ data: { alreadyExported: false } })
+      .mockResolvedValueOnce({ data: { alreadyExported: true } })
+      .mockResolvedValueOnce({ data: { alreadyExported: true } })
+    fireEvent.click(screen.getByRole('button', { name: 'Export 2 to Calendar' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Export saved occurrences' }))
+    await flushMicrotasks()
+    await flushMicrotasks()
+    expect(mockShowToast).toHaveBeenCalledWith(expect.stringContaining('3 Discord event(s) already exported'), 'success')
+    expect(planning).not.toBeChecked()
+  })
+
+  it('explains Discord publishing permissions without affecting other export destinations', async () => {
+    mockCalendarResponse({
+      canEdit: false,
+      discordSources: [{ id: 'discord-1', display_name: 'Discord', is_active: true, discord_guild_id: '123456789012345678' }],
+      meetings: [{ id: 'meeting-1', title: 'Planning', time_slots: ['2026-06-10T13:00'], duration_minutes: 30 }],
+    })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await openCalendarSyncsPanel()
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Discord/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Planning for calendar export' }))
+    expect(screen.getByText('Only calendar editors can publish its meetings to Discord.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Export 1 to Discord' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Export 1 to Calendar' })).toBeInTheDocument()
+  })
+
+  it('keeps Discord sources out of Google exports when both types are selected', async () => {
+    mockCalendarResponse({
+      googleSource: true,
+      discordSources: [{ id: 'discord-1', display_name: 'Discord', is_active: true, discord_guild_id: '123456789012345678' }],
+      meetings: [{ id: 'meeting-1', title: 'Planning', time_slots: ['2026-06-10T13:00'], duration_minutes: 30 }],
+    })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await openCalendarSyncsPanel()
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Focus\b/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Google Work/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Discord/ }))
+    await flushMicrotasks()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Planning for calendar export' }))
+    expect(screen.queryByRole('button', { name: 'Export 1 to Discord' })).not.toBeInTheDocument()
+    vi.mocked(apiClient.post)
+      .mockResolvedValueOnce({ data: { totalCreated: 1, totalFailed: 0, results: [] } })
+      .mockResolvedValueOnce({ data: { alreadyExported: false } })
+    fireEvent.click(screen.getByRole('button', { name: 'Export 1 to Calendar' }))
+    await flushMicrotasks()
+    expect(apiClient.post).toHaveBeenCalledWith('/api/calendar-sources/export', expect.objectContaining({ targetSourceIds: ['google-1'] }))
+    expect(apiClient.post).toHaveBeenCalledWith('/api/discord/events/export', expect.objectContaining({ eventId: 'meeting-1', guildId: '123456789012345678' }))
+  })
+
+  it('reports unsaved meetings before starting a Discord export', async () => {
+    mockCalendarResponse({
+      discordSources: [{ id: 'discord-1', display_name: 'Discord', is_active: true, discord_guild_id: '123456789012345678' }],
+      meetings: [{ title: 'Unsaved', time_slots: ['2026-06-10T13:00'], duration_minutes: 30 }],
+    })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await openCalendarSyncsPanel()
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Focus\b/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Discord/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Unsaved for calendar export' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Export 1 to Calendar' }))
+    await flushMicrotasks()
+    expect(mockShowToast).toHaveBeenCalledWith(expect.stringContaining('Save the selected meeting before exporting to Discord.'), 'error')
+  })
+
+  it('reports a Discord location validation failure and retains the meeting for correction', async () => {
+    mockCalendarResponse({
+      discordSources: [{ id: 'discord-1', display_name: 'Discord', is_active: true, discord_guild_id: '123456789012345678' }],
+      meetings: [{ id: 'meeting-1', title: 'Planning', time_slots: ['2026-06-10T13:00'], duration_minutes: 30 }],
+    })
+    renderCalendarPage()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await openCalendarSyncsPanel()
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Focus\b/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Discord/ }))
+    const meeting = screen.getByRole('checkbox', { name: 'Select Planning for calendar export' })
+    fireEvent.click(meeting)
+    vi.mocked(apiClient.post).mockRejectedValueOnce(new Error('Enter an external location of 1-100 characters.'))
+    fireEvent.click(screen.getByRole('button', { name: 'Export 1 to Calendar' }))
+    await flushMicrotasks()
+    expect(mockShowToast).toHaveBeenCalledWith(expect.stringContaining('Enter an external location'), 'error')
+    expect(meeting).toBeChecked()
   })
 
   it('shows Secret Swarm only when time items exist, auto-selects it, and marks the busy slot', async () => {

@@ -121,7 +121,7 @@ describe('Mailbox OAuth transactions', () => {
     expect(verifyMailboxOAuthState(`${transaction.state}x`)).toBeNull()
     const valid = verifyMailboxOAuthState(transaction.state)!
     expect(verifyMailboxOAuthState(signMailboxOAuthState({ ...valid, expiresAt: Date.now() + MAILBOX_OAUTH_MAX_AGE_MS * 2 }))).toBeNull()
-    for (const payload of [owner, { ...valid, userId: {} }, { ...valid, expiresAt: 'tomorrow' }, null]) {
+    for (const payload of [owner, { ...valid, userId: {} }, { ...valid, expiresAt: 'tomorrow' }, { ...valid, reconnectAccountId: 'invalid' }, null]) {
       const data = Buffer.from(JSON.stringify(payload)).toString('base64url')
       const state = `${data}.${createHmac('sha256', 'test-jwt-secret').update(data).digest('base64url')}`
       expect(verifyMailboxOAuthState(state)).toBeNull()

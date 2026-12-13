@@ -1,14 +1,15 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { Calendar, ExternalLink, Download, CalendarPlus, MapPin, ArrowLeft, Loader2, Copy, Check, Clock, Bell, BellOff, ChevronDown } from 'lucide-react'
-import { apiClient } from '../lib/api-client'
-import { downloadICSFile, buildOutlookCalendarUrl, isSafeUrl, resolveMeetingTitle } from '../lib/calendar-utils'
+import { apiClient, dedupedGet } from '../lib/api-client'
+import { downloadICSFile, buildOutlookCalendarUrl, resolveMeetingTitle } from '../lib/calendar-utils'
 import { getPrimaryTimezone, getTimezoneAbbr } from '../lib/timezone-data'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../components/Toast'
 import { Button } from '../components/ui'
 import { OVERLAY_LAYER_CLASS } from '../lib/overlay-layers'
 import { stripHtmlTags } from '../lib/strip-html-tags'
+import { getEventLocationDisplay } from '@/lib/event-location'
 
 /** Render URLs as clickable links with copy buttons */
 function LinkifyText({ text }: { text: string }) {
@@ -45,6 +46,9 @@ function LinkifyText({ text }: { text: string }) {
 
 type MeetingData = {
   id: string
+  share_id?: string
+  is_recurring?: boolean
+  occurrence_resolution?: 'series' | 'location' | 'none'
   kind: 'calendar' | 'event'
   title: string
   description: string | null
@@ -76,7 +80,8 @@ function buildGoogleCalendarUrl(meeting: MeetingData): string {
     dates: `${new Date(meeting.start_time).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}/${new Date(meeting.end_time).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}`,
   })
   if (meeting.description) params.set('details', meeting.description)
-  if (meeting.meeting_link) params.set('location', meeting.meeting_link)
+  const location = getEventLocationDisplay(meeting)
+  if (location.location || location.meeting_link) params.set('location', location.location || location.meeting_link!)
   return `https://calendar.google.com/calendar/render?${params.toString()}`
 }
 
@@ -108,6 +113,7 @@ export default function MeetingPage() {
   const { isAuthenticated, login } = useAuth()
   const { showToast } = useToast()
   const [meeting, setMeeting] = useState<MeetingData | null>(null)
+  const meetingLocation = meeting ? getEventLocationDisplay(meeting) : null
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [isSubscribed, setIsSubscribed] = useState(false)
@@ -124,18 +130,54 @@ export default function MeetingPage() {
 
   useEffect(() => {
     if (!meetingId) return
+    let cancelled = false
+    let inFlight = false
+    let hasContent = false
+    let shouldRefresh = false
+    let refreshDelay = 30_000
+    let timer: ReturnType<typeof setTimeout> | undefined
+    setMeeting(null)
+    setLoading(true)
+    setError(null)
     const fetchMeeting = async () => {
+      if (inFlight || cancelled) return
+      inFlight = true
+      clearTimeout(timer)
       try {
-        const res = await apiClient.get(`/api/meetings/single/${meetingId}`)
-        setMeeting(res.data.meeting)
+        const res = await dedupedGet<{ meeting: MeetingData }>(`/api/meetings/single/${meetingId}`)
+        if (cancelled) return
+        const nextMeeting = res.data.meeting
+        setMeeting(nextMeeting)
+        setError(null)
+        hasContent = true
+        const remainingMs = new Date(nextMeeting.end_time).getTime() - Date.now()
+        shouldRefresh = remainingMs > 0 || nextMeeting.occurrence_resolution === 'none'
+        refreshDelay = remainingMs > 0 ? Math.max(1_000, Math.min(30_000, remainingMs)) : 300_000
       } catch {
-        setError('Meeting not found or no longer available.')
+        if (cancelled) return
+        if (hasContent) {
+          showToast('Could not refresh meeting details. Showing the last available information.', 'error')
+          refreshDelay = 30_000
+        } else {
+          setError('Meeting not found or no longer available.')
+        }
       } finally {
-        setLoading(false)
+        inFlight = false
+        if (!cancelled) {
+          setLoading(false)
+          if (shouldRefresh) timer = setTimeout(fetchMeeting, refreshDelay)
+        }
       }
     }
     fetchMeeting()
-  }, [meetingId])
+    const handleFocus = () => { void fetchMeeting() }
+    window.addEventListener('focus', handleFocus)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      window.removeEventListener('focus', handleFocus)
+    }
+  }, [meetingId, showToast])
 
   useEffect(() => {
     if (!isAuthenticated || !meeting?.calendar_hash) {
@@ -326,8 +368,8 @@ export default function MeetingPage() {
   // can update second-by-second and the join button can flip on/off cleanly.
   // Otherwise tick once a minute to save work.
   const nearStart = meeting ? Math.abs(startMs - Date.now()) <= JOIN_WINDOW_MS + 1000 : false
-  const now = useNow(nearStart ? 1_000 : 60_000)
-  const isPast = meeting ? endMs < now : false
+  const now = Math.max(useNow(nearStart ? 1_000 : 60_000), Date.now())
+  const isPast = meeting ? endMs <= now : false
   const hasStarted = meeting ? startMs <= now : true
   const displayTitle = meeting
     ? resolveMeetingTitle({ title: meeting.title, calendarTitle: meeting.calendar_title })
@@ -384,7 +426,22 @@ export default function MeetingPage() {
 
         {/* Meeting card */}
         <div className="bg-card border border-border rounded-xl shadow-xs p-6 md:p-8">
-          {isPast && (
+          {meeting.occurrence_resolution === 'series' && (
+            <p className="mb-4 rounded-md bg-info-subtle px-3 py-2 text-sm text-info">
+              Showing the next occurrence from the public calendar.
+            </p>
+          )}
+          {meeting.occurrence_resolution === 'location' && (
+            <p className="mb-4 rounded-md bg-warning-subtle px-3 py-2 text-sm text-warning">
+              Showing a possible upcoming match based on a shared location or meeting link. Check the details before joining.
+            </p>
+          )}
+          {isPast && meeting.occurrence_resolution === 'none' && (
+            <p className="mb-4 rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">
+              No upcoming matching event was found. Showing the last available event.
+            </p>
+          )}
+          {isPast && !meeting.is_recurring && (
             <div className="inline-block px-2 py-0.5 mb-3 text-xs font-medium bg-muted text-muted-foreground rounded">
               Past Event
             </div>
@@ -410,19 +467,19 @@ export default function MeetingPage() {
             </div>
 
             {/* Location */}
-            {meeting.location && (
+            {meetingLocation?.location && (
               <div className="flex items-start gap-3 text-sm text-foreground">
                 <MapPin className="w-5 h-5 mt-0.5 text-muted-foreground shrink-0" />
-                <span>{meeting.location}</span>
+                <span>{meetingLocation.location}</span>
               </div>
             )}
 
             {/* Meeting link */}
-            {meeting.meeting_link && (
+            {meetingLocation?.meeting_link && (
               <div className="flex items-start gap-3">
                 <MapPin className="w-5 h-5 mt-0.5 text-muted-foreground shrink-0" />
                 <div className="text-sm">
-                  <LinkifyText text={meeting.meeting_link} />
+                  <LinkifyText text={meetingLocation.meeting_link} />
                 </div>
               </div>
             )}
@@ -464,20 +521,6 @@ export default function MeetingPage() {
                 <CalendarPlus className="w-5 h-5 shrink-0" />
                 Outlook
               </a>
-
-              <button
-                onClick={() => downloadICSFile({
-                  title: displayTitle,
-                  description: meeting.description,
-                  start_time: meeting.start_time,
-                  end_time: meeting.end_time,
-                  meeting_link: meeting.meeting_link,
-                })}
-                className="flex min-h-12 items-center justify-center gap-2 px-4 py-3 rounded-lg text-base font-medium bg-muted text-foreground hover:bg-muted/80 transition-colors border border-border"
-              >
-                <Download className="w-5 h-5 shrink-0" />
-                .ics
-              </button>
 
               <div className="relative min-w-0" ref={timeManagerMenuRef}>
                 <Button
@@ -557,6 +600,20 @@ export default function MeetingPage() {
                   </div>
                 )}
               </div>
+              <Button
+                emphasis="outline"
+                icon={<Download className="w-5 h-5 shrink-0" />}
+                className="min-h-12"
+                onClick={() => downloadICSFile({
+                  title: displayTitle,
+                  description: meeting.description,
+                  start_time: meeting.start_time,
+                  end_time: meeting.end_time,
+                  meeting_link: meeting.meeting_link,
+                })}
+              >
+                .ics
+              </Button>
             </div>
 
             <p className="text-xs text-muted-foreground">
@@ -636,10 +693,10 @@ export default function MeetingPage() {
           )}
 
           {/* Join meeting button -- visible from 5 minutes before start until end */}
-          {isSafeUrl(meeting.meeting_link) && !isPast && (hasStarted || withinJoinWindow) && (
+          {meetingLocation?.meeting_link && !isPast && (hasStarted || withinJoinWindow) && (
             <div className="mt-5 pt-5 border-t border-border">
               <a
-                href={meeting.meeting_link ?? undefined}
+                href={meetingLocation.meeting_link}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-full flex items-center justify-center gap-2 px-4 py-3 rounded-lg text-sm font-medium bg-primary text-primary-foreground hover:opacity-90 transition-colors"
@@ -651,7 +708,7 @@ export default function MeetingPage() {
           )}
 
           {/* Meeting Over button */}
-          {isPast && (
+          {isPast && !meeting.is_recurring && (
             <div className="mt-5 pt-5 border-t border-border">
               <Button
                 fullWidth

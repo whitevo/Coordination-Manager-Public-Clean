@@ -4,6 +4,9 @@ import express from 'express'
 import request from 'supertest'
 import { errorHandler } from '../../middleware/error-handler.js'
 
+const { discordEvents } = vi.hoisted(() => ({ discordEvents: vi.fn() }))
+vi.mock('../../services/discord-calendar-source.js', () => ({ fetchDiscordCalendarEvents: discordEvents }))
+
 // ─── Mock Supabase ──────────────────────────────────────────
 
 const mockFrom = vi.fn()
@@ -1053,6 +1056,22 @@ describe('Calendar Sources API', () => {
   // ─────────────────────────────────────────────────────────
 
   describe('POST /busy — Fetch Google Calendar busy times', () => {
+    it('includes enabled Discord events as busy blocks and reports missing duration errors', async () => {
+      const source = { id: 'discord-source', source_type: 'discord_events', is_active: true, display_name: 'Swarm', color: '#123456' }
+      const chain = createChain()
+      mockFrom.mockReturnValue(chain)
+      mockSelect.mockReturnValue(chain)
+      mockEq.mockReturnValue(chain)
+      mockIn.mockReturnValue({ data: [source], error: null })
+      const body = { sourceIds: [source.id], timeMin: '2099-01-01T00:00:00Z', timeMax: '2099-01-08T00:00:00Z', includeSummaries: true }
+      discordEvents.mockResolvedValueOnce([{ start: '2099-01-01T10:00:00Z', end: '2099-01-01T11:00:00Z', title: 'Meeting' }])
+      const response = await request(app).post('/api/calendar-sources/busy').send(body)
+      expect(response.body.busyBlocks).toEqual([{ start: '2099-01-01T10:00:00Z', end: '2099-01-01T11:00:00Z', summary: 'Meeting', sourceId: source.id, color: source.color }])
+      discordEvents.mockRejectedValueOnce(new Error('Set a duration'))
+      const failed = await request(app).post('/api/calendar-sources/busy').send(body)
+      expect(failed.body.sourceErrors).toEqual([expect.objectContaining({ sourceId: source.id, error: 'Set a duration' })])
+    })
+
     it('should return 400 when no sourceIds are provided', async () => {
       const res = await request(app)
         .post('/api/calendar-sources/busy')

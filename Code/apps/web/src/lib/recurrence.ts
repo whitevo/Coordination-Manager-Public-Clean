@@ -1,4 +1,4 @@
-import { addDays, format } from 'date-fns'
+import { format } from 'date-fns'
 
 export type RecurrenceType = 'none' | 'weekly' | 'biweekly' | 'monthly' | 'monthlyWeek' | 'custom'
 export type RecurrenceUnit = 'day' | 'week' | 'month'
@@ -18,8 +18,24 @@ export interface RecurrenceRule {
   exceptions?: string[]
 }
 
+export function formatRecurrenceSummary(rule: RecurrenceRule | null | undefined): string {
+  if (!rule || rule.type === 'none') return 'Does not repeat'
+  if (rule.type === 'weekly') return 'Weekly'
+  if (rule.type === 'biweekly') return 'Bi-weekly'
+  if (rule.type === 'monthly') return 'Monthly'
+  if (rule.type === 'monthlyWeek') {
+    const weekLabels = ['1st', '2nd', '3rd', '4th']
+    const weeks = rule.monthWeeks && rule.monthWeeks.length > 0 ? rule.monthWeeks : []
+    return weeks.length > 0 ? `Monthly (${weeks.map((w) => weekLabels[w - 1] || `${w}th`).join(', ')} wk)` : 'Monthly (by week)'
+  }
+  const interval = rule.interval || 1
+  const unit = rule.unit || 'week'
+  return `Every ${interval} ${unit}${interval === 1 ? '' : 's'}`
+}
+
 export type PublicEvent = {
   id: string
+  share_id?: string
   title: string
   description?: string | null
   meeting_link?: string | null
@@ -35,6 +51,10 @@ export type PublicEvent = {
   calendar_hash?: string
   network_source_key?: string
   moderation_targets?: Array<{ type: 'user_event' | 'meeting'; id: string }>
+}
+
+export function getPublicEventShareId(event: Pick<PublicEvent, 'id' | 'share_id'>): string {
+  return event.share_id || event.id.replace(/__occ__.*$/, '').replace(/^coord_/, '')
 }
 
 export function ensureUTC(ts: string): string {
@@ -193,7 +213,8 @@ export function getRecurringEventStartsInRange(
   const firstOffset = hasCountLimit ? 0 : Math.max(0, Math.floor((rangeStart.getTime() - baseDay.getTime()) / DAY_MS) - 1)
 
   for (let offset = firstOffset; offset <= maxOffset; offset++) {
-    const candidate = addDays(baseStart, offset)
+    const candidate = new Date(baseStart)
+    candidate.setUTCDate(candidate.getUTCDate() + offset)
     const candidateDay = new Date(Date.UTC(candidate.getUTCFullYear(), candidate.getUTCMonth(), candidate.getUTCDate()))
     if (candidateDay.getTime() < baseDay.getTime()) continue
     if (endDate && candidateDay.getTime() > Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate())) break

@@ -18,6 +18,7 @@ import { MAILBOX_REMOTE_NEW_MAIL_EVENT } from '../mailbox-notifications'
 const mocks = vi.hoisted(() => ({
   get: vi.fn<(url: string, config?: { params?: Record<string, unknown> }) => Promise<{ data: unknown }>>(),
   getSessionCacheValue: vi.fn<(key: string) => unknown>(),
+  isSessionCacheFresh: vi.fn(() => false),
   post: vi.fn().mockResolvedValue({ data: { success: true, new_message_count: 0 } }),
   patch: vi.fn().mockResolvedValue({ data: {} }),
   put: vi.fn().mockResolvedValue({ data: {} }),
@@ -44,7 +45,7 @@ vi.mock('../../contexts/LayoutContext', () => ({
 }))
 vi.mock('../../lib/session-data-cache', () => ({
   getSessionCacheValue: mocks.getSessionCacheValue,
-  isSessionCacheFresh: () => false,
+  isSessionCacheFresh: mocks.isSessionCacheFresh,
   setSessionCacheValue: vi.fn(),
 }))
 
@@ -100,6 +101,45 @@ async function renderMailbox() {
 }
 
 describe('Mailbox request reliability', () => {
+  it('shows a warmed inbox while the fresh inbox request is still pending', async () => {
+    const filter = buildDefaultMailboxFilterState([])
+    filter.activeFilterId = 'preset-hide-read'
+    localStorage.setItem('mailbox:filters:v5:mobile-user', JSON.stringify(filter))
+    const cached = [
+      ...Array.from({ length: 65 }, (_, index) => ({ ...message, id: `read-${index}`, is_read: true })),
+      { ...message, id: 'matching-cached-message', subject: 'Cached unread email', is_read: false },
+    ]
+    mocks.isSessionCacheFresh.mockReturnValue(true)
+    mocks.getSessionCacheValue.mockImplementation(key => key === 'mailbox:messages:mobile-user' ? cached : undefined)
+    const defaultGet = mocks.get.getMockImplementation()!
+    mocks.get.mockImplementation((url, config) => url === '/api/mailbox/messages'
+      ? new Promise(() => {})
+      : defaultGet(url, config))
+    render(
+      <MemoryRouter initialEntries={['/mailbox']}>
+        <MailboxPage />
+      </MemoryRouter>
+    )
+    expect(await screen.findAllByTestId('mailbox-message-row')).toHaveLength(1)
+    expect(screen.getByText('Cached unread email')).toBeInTheDocument()
+  })
+
+  it('does not reflag old matching messages while the inbox loads', async () => {
+    localStorage.setItem('cm-nav-quick-tools', JSON.stringify(['mailbox']))
+    localStorage.setItem('mailbox:last-new-mail-check:v1:mobile-user', String(Date.now()))
+    const defaultGet = mocks.get.getMockImplementation()!
+    mocks.get.mockImplementation(async (url, config) => {
+      if (url === '/api/mailbox/messages') return { data: { messages: [{ ...message, is_read: false }], total: 1 } }
+      if (url === '/api/mailbox/preferences/notification-rules') return {
+        data: { enabled: true, rules: { systemTags: [{ id: 'system:unread', mode: 'notify' }], userTags: [] } },
+      }
+      return defaultGet(url, config)
+    })
+    await renderMailbox()
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith('/api/mailbox/preferences/notification-rules', undefined))
+    expect(localStorage.getItem('mailbox:has-new-notification:v1:mobile-user')).toBeNull()
+  })
+
   it('does not send delayed prefetch requests after leaving the mailbox', async () => {
     localStorage.setItem('mailbox:last-new-mail-check:v1:mobile-user', String(Date.now()))
     const defaultGet = mocks.get.getMockImplementation()!
@@ -515,8 +555,10 @@ function mockThreadScrollGeometry(messageIds: string[]) {
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.getSessionCacheValue.mockReset()
+  mocks.isSessionCacheFresh.mockReset().mockReturnValue(false)
   mocks.post.mockReset().mockResolvedValue({ data: { success: true, new_message_count: 0 } })
   mocks.patch.mockReset().mockResolvedValue({ data: {} })
+  mocks.put.mockReset().mockResolvedValue({ data: {} })
   localStorage.clear()
   sessionStorage.clear()
   mockInboxHeaderWidth = 343
@@ -581,6 +623,66 @@ afterEach(() => {
 })
 
 describe('Mailbox filter recovery', () => {
+  describe.each(['load', 'seed'] as const)('during shared preference %s', (phase) => {
+    it.each(['renamed', 'deleted'] as const)(
+      'preserves Show All recovery when the filter was %s',
+      async (change) => {
+        const filterState = buildDefaultMailboxFilterState([])
+        filterState.activeFilterId = 'preset-hide-read'
+        if (change === 'renamed') {
+          filterState.filters[0] = { ...filterState.filters[0], name: 'Everything' }
+        } else {
+          filterState.filters = filterState.filters.filter(
+            (filter) => filter.id !== MAILBOX_DEFAULT_FILTER_ID
+          )
+        }
+        const filterStateKey = `${MAILBOX_FILTERS_STATE_KEY_PREFIX}mobile-user`
+        const primaryFilterKey = `${MAILBOX_PRIMARY_FILTER_KEY_PREFIX}mobile-user`
+        localStorage.setItem(filterStateKey, JSON.stringify(filterState))
+        localStorage.setItem(primaryFilterKey, 'preset-hide-read')
+        const sharedFilters = phase === 'load'
+          ? [...filterState.filters, buildCustomMailboxFilter('Shared custom view', [])]
+          : filterState.filters
+
+        let finishPreferences!: () => void
+        const pendingPreferences = new Promise<void>((resolve) => {
+          finishPreferences = resolve
+        })
+        const defaultGet = mocks.get.getMockImplementation()!
+        mocks.get.mockImplementation(async (url, config) => {
+          if (url !== '/api/mailbox/preferences/filter-rules') return defaultGet(url, config)
+          if (phase === 'load') await pendingPreferences
+          return { data: { filters: phase === 'load' ? sharedFilters : [] } }
+        })
+        mocks.put.mockImplementation(async () => {
+          if (phase === 'seed') await pendingPreferences
+          return { data: {} }
+        })
+
+        render(
+          <MemoryRouter initialEntries={['/mailbox?tab=mailbox']}>
+            <MailboxPage />
+          </MemoryRouter>
+        )
+        fireEvent.click(await screen.findByRole('button', { name: 'Show addressed emails' }))
+        await act(async () => {
+          finishPreferences()
+          await pendingPreferences
+        })
+
+        await waitFor(() => {
+          const saved = parseMailboxFilterState(localStorage.getItem(filterStateKey), [])
+          expect(saved.filters.find((filter) => filter.id === MAILBOX_DEFAULT_FILTER_ID))
+            .toEqual(buildDefaultMailboxFilterState([]).filters[0])
+          expect(saved.activeFilterId).toBe(MAILBOX_DEFAULT_FILTER_ID)
+          expect(saved.filters.filter((filter) => filter.id !== MAILBOX_DEFAULT_FILTER_ID))
+            .toEqual(sharedFilters.filter((filter) => filter.id !== MAILBOX_DEFAULT_FILTER_ID))
+        })
+        expect(localStorage.getItem(primaryFilterKey)).toBe('preset-hide-read')
+      }
+    )
+  })
+
   it('shows addressed emails without changing the primary filter', async () => {
     const filterState = buildDefaultMailboxFilterState([])
     filterState.activeFilterId = 'preset-hide-read'
@@ -948,6 +1050,61 @@ describe('Mailbox mobile reader navigation', () => {
     }
   })
 
+  it('reconciles an empty-body sent reply with its provider copy instead of duplicating it', async () => {
+    const replySource = { ...message, from_email: 'recipient@example.com' }
+    const sentAt = new Date().toISOString()
+    const imported = {
+      ...message, id: 'imported-reply', provider_message_id: null,
+      from_email: account.address, to_emails: 'recipient@example.com',
+      subject: 'Re: Mobile navigation fixture',
+      body_text: 'On 2026-10-04 12:00 UTC, Fixture <fixture@example.com> wrote:\n> Email reader content',
+      received_at: sentAt, is_provider_sent: true,
+    }
+    const defaultGet = mocks.get.getMockImplementation()!
+    let synced = false
+    let resolveSync!: (response: { data: { success: boolean } }) => void
+    mocks.get.mockImplementation(async (url) => {
+      if (url === '/api/mailbox/messages/mobile-message/thread') {
+        return { data: { ...threadResponse.data, messages: synced ? [replySource, imported] : [replySource] } }
+      }
+      return defaultGet(url)
+    })
+    mocks.post.mockImplementation(async (url: string, payload: unknown) => {
+      if (url === '/api/mailbox/drafts') {
+        return { data: { draft: { ...(payload as Record<string, unknown>), id: 'sent-draft' } } }
+      }
+      if (url === '/api/mailbox/drafts/sent-draft/send') {
+        return { data: { draft: { sent_at: sentAt }, provider_message_id: null } }
+      }
+      if (url === `/api/mailbox/accounts/${account.id}/sync`) {
+        return new Promise((resolve) => { resolveSync = resolve })
+      }
+      return { data: { success: true } }
+    })
+    await renderMailbox()
+    fireEvent.click(screen.getByTestId('mailbox-message-row'))
+    await screen.findByRole('button', { name: 'Reply' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reply' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Send' })) })
+    let headers = screen.getAllByTestId('mailbox-thread-message-header')
+    expect(headers).toHaveLength(2)
+    expect(headers[1]).toHaveAttribute('data-message-id', 'sent-draft:sent-draft')
+    await act(async () => {
+      synced = true
+      resolveSync({ data: { success: true } })
+    })
+    headers = screen.getAllByTestId('mailbox-thread-message-header')
+    expect(headers).toHaveLength(2)
+    expect(headers[1]).toHaveAttribute('data-message-id', 'imported-reply')
+    expect(screen.queryByRole('alert')).toBeNull()
+    // The empty authored body renders a placeholder with the history collapsed behind the expander.
+    expect(screen.getByText('(No reply text)')).toBeInTheDocument()
+    const details = screen.getByText('Quoted history').closest('details')
+    expect(details).not.toBeNull()
+    expect(details?.hasAttribute('open')).toBe(false)
+    expect(details?.textContent).toContain('> Email reader content')
+  })
+
   it.each(['send-failure', 'sync-failure', 'sync-delayed', 'navigation'] as const)(
     'preserves the correct reader and draft for %s after sending',
     async (scenario) => {
@@ -1025,6 +1182,37 @@ describe('Mailbox mobile reader navigation', () => {
     }
   )
 
+  it('keeps messages merged from another provider thread collapsed except the opened email', async () => {
+    const other = { ...message, id: 'other-email', thread_id: 'other-thread', subject: 'Other conversation', received_at: '2026-10-04T12:30:00Z' }
+    const extra = { ...message, id: 'extra-email', thread_id: 'other-thread', subject: 'Other conversation', received_at: '2026-10-04T13:00:00Z' }
+    const defaultGet = mocks.get.getMockImplementation()!
+    mocks.get.mockImplementation(async (url) => {
+      if (url === '/api/mailbox/messages') return { data: { messages: [message, other], total: 2 } }
+      if (url === '/api/mailbox/messages/mobile-message/thread') {
+        return { data: { ...threadResponse.data, messages: [message] } }
+      }
+      if (url === '/api/mailbox/messages/other-email/thread') {
+        return { data: { thread: { id: 'other-thread', account_id: account.id }, messages: [message, other, extra] } }
+      }
+      return defaultGet(url)
+    })
+    await renderMailbox()
+    fireEvent.click(
+      screen.getAllByTestId('mailbox-message-row').find(row => row.textContent?.includes('Mobile navigation fixture'))!
+    )
+    await screen.findByRole('button', { name: 'Reply' })
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Inbox' }))
+    fireEvent.click(
+      screen.getAllByTestId('mailbox-message-row').find(row => row.textContent?.includes('Other conversation'))!
+    )
+    await waitFor(() => expect(screen.getAllByTestId('mailbox-thread-message-header')).toHaveLength(3))
+    const headers = screen.getAllByTestId('mailbox-thread-message-header')
+    const headerById = (id: string) =>
+      headers.find(header => header.getAttribute('data-message-id') === id)!
+    expect(headerById('other-email')).toHaveAttribute('aria-expanded', 'true')
+    expect(headerById('extra-email')).toHaveAttribute('aria-expanded', 'false')
+  })
+
   it.each([360, 390, 430, 768, 844])(
     'keeps format beside the mobile reader title and actions with each email at %ipx',
     async (width) => {
@@ -1095,7 +1283,7 @@ describe('Mailbox mobile reader navigation', () => {
     expect(summary).toHaveAccessibleName('Email format: System')
     fireEvent.click(screen.getByRole('button', { name: 'Trust domain and render HTML' }))
     expect(summary).toHaveAccessibleName('Email format: Trusted')
-    expect(summary.querySelector('.lucide-check')).not.toBeNull()
+    expect(summary.querySelector('.lucide-shield-check')).not.toBeNull()
     expect(summary.querySelector('.lucide-help-circle')).toBeNull()
     expect(screen.getByTitle(`Trusted HTML message ${message.id}`)).toBeInTheDocument()
     fireEvent.click(summary)
@@ -1133,7 +1321,7 @@ describe('Mailbox mobile reader navigation', () => {
     expect(summary).toHaveClass('border-warning-muted', 'bg-warning-subtle', 'text-warning')
     expect(summary).toHaveAttribute('title', 'Choose email format - sender domain not trusted')
     expect(summary.querySelector('.lucide-help-circle')).not.toBeNull()
-    expect(summary.querySelector('.lucide-check')).toBeNull()
+    expect(summary.querySelector('.lucide-shield-check')).toBeNull()
   })
 
   it('uses the selected sender trust state rather than the newest or all thread senders', async () => {
@@ -1155,7 +1343,7 @@ describe('Mailbox mobile reader navigation', () => {
     await renderMailbox()
     fireEvent.click(screen.getByTestId('mailbox-message-row'))
     const summary = await screen.findByLabelText('Email format: Raw')
-    expect(summary.querySelector('.lucide-check')).not.toBeNull()
+    expect(summary.querySelector('.lucide-shield-check')).not.toBeNull()
     const headers = screen.getAllByTestId('mailbox-thread-message-header')
     fireEvent.click(headers[1])
     expect(summary.querySelector('.lucide-help-circle')).not.toBeNull()
@@ -1492,6 +1680,28 @@ describe('Mailbox mobile reader navigation', () => {
     expect(screen.getByRole('button', { name: 'Compose a new email' }).textContent).not.toContain('New Email')
   })
 
+  it.each([
+    { width: 343, showsLabel: false },
+    { width: 400, showsLabel: true },
+  ])('clears the Inbox search and adapts its label at $width px', async ({ width, showsLabel }) => {
+    mockInboxHeaderWidth = width
+    await renderMailbox()
+    const searchInput = screen.getByPlaceholderText('Search subject, sender, recipients, and content')
+    expect(screen.queryByRole('button', { name: 'Clear inbox search' })).not.toBeInTheDocument()
+
+    fireEvent.change(searchInput, { target: { value: 'Fixture' } })
+    const clearButton = screen.getByRole('button', { name: 'Clear inbox search' })
+    if (showsLabel) {
+      expect(clearButton).toHaveTextContent('Clear')
+    } else {
+      expect(clearButton).not.toHaveTextContent('Clear')
+    }
+
+    fireEvent.click(clearButton)
+    expect(searchInput).toHaveValue('')
+    expect(screen.queryByRole('button', { name: 'Clear inbox search' })).not.toBeInTheDocument()
+  })
+
   it('keeps guide panels responsive and the Accounts shortcut inside Start here', async () => {
     await renderMailbox()
     selectSection('Learner Guide')
@@ -1820,9 +2030,33 @@ describe('Mailbox mobile reader navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Move 1 emails to provider trash' }))
     fireEvent.click(screen.getByRole('button', { name: 'Move to trash' }))
     await screen.findByText('Error: Provider trash failed')
+    fireEvent.click(screen.getByRole('button', { name: `Reconnect ${account.address}` }))
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith(
+      '/api/mailbox/oauth/gmail/auth-url',
+      expect.objectContaining({ params: { identity_group: 'personal', account_id: account.id }, withCredentials: true }),
+    ))
     expect(screen.getByRole('heading', { name: 'Inbox' })).toBeTruthy()
     expect(screen.queryByRole('heading', { name: 'Thread Viewer' })).toBeNull()
     await screen.findByTestId('mailbox-message-row')
+  })
+
+  it('offers reconnect alongside retry only for an errored OAuth account', async () => {
+    const defaultGet = mocks.get.getMockImplementation()!
+    mocks.get.mockImplementation(async (url, config) => url === '/api/mailbox/accounts'
+      ? { data: { accounts: [
+          { ...account, status: 'error', sync_error: 'Provider error', sync_error_kind: 'transient' },
+          { ...account, id: 'healthy-account', address: 'healthy@example.com' },
+        ] } }
+      : defaultGet(url, config))
+    render(<MemoryRouter initialEntries={['/mailbox?tab=settings&settings=accounts']}><MailboxPage /></MemoryRouter>)
+    await screen.findByText('Provider error')
+    expect(screen.getByRole('button', { name: 'Retry Sync' })).toBeVisible()
+    expect(screen.getAllByRole('button', { name: 'Reconnect Gmail' })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect Gmail' }))
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith(
+      '/api/mailbox/oauth/gmail/auth-url',
+      expect.objectContaining({ params: { identity_group: 'personal', account_id: account.id }, withCredentials: true }),
+    ))
   })
 
   it('still opens the next thread after trashing on desktop', async () => {

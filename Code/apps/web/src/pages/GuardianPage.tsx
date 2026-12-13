@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 import { useLearnerMode } from '../contexts/LearnerModeContext'
-import { apiClient } from '../lib/api-client'
+import { apiClient, dedupedGet } from '../lib/api-client'
 import { getPrimaryTimezone, formatDateTimeInTimezone, formatTimeInTimezone, getTimezoneAbbr } from '../lib/timezone-data'
 import { OVERLAY_LAYER_CLASS } from '../lib/overlay-layers'
 import { useOverlayLayer } from '../lib/use-overlay-layer'
@@ -174,6 +174,14 @@ interface ServerChannelData {
 }
 
 type Tab = 'dashboard' | 'configuration' | 'server-settings' | 'channel-settings' | 'moderators' | 'ban-list'
+const IMAGE_SPAM_GROUP_ID = 'a0420000-0000-4000-8000-000000000001'
+const IMAGE_SPAM_GROUP_NAME = 'Cross-channel image spam'
+const IMAGE_SPAM_EXPLANATION = 'Identical image posted across multiple channels within 60 seconds.'
+
+function isImageSpamFlag(message: FlaggedMessage): boolean {
+  return message.matched_rule_group_id === IMAGE_SPAM_GROUP_ID ||
+    (message.matched_rule_group_id === null && message.matched_rule_group_name === IMAGE_SPAM_GROUP_NAME)
+}
 
 // ─── Access Gate ──────────────────────────────────────────────────────
 
@@ -1163,6 +1171,9 @@ function DashboardTab() {
               className="px-2 py-1.5 text-xs bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary min-w-[160px]"
             >
               <option value="">All categories</option>
+              {!groups.some(group => group.id === IMAGE_SPAM_GROUP_ID) && (
+                <option value={IMAGE_SPAM_GROUP_ID}>{IMAGE_SPAM_GROUP_NAME}</option>
+              )}
               {groups.map(g => (
                 <option key={g.id} value={g.id}>{g.name}</option>
               ))}
@@ -1416,6 +1427,9 @@ function DashboardTab() {
                               </Button>
                             </td>
                             <td className="px-3 py-2 text-foreground">
+                              {isImageSpamFlag(msg) && expandedFlaggedRows.has(msg.id) && (
+                                <p className="mb-1 text-xs font-medium text-foreground">{IMAGE_SPAM_EXPLANATION}</p>
+                              )}
                               {msg.content ? (
                                 <div className={expandedFlaggedRows.has(msg.id) ? 'whitespace-pre-wrap break-all' : 'truncate'}>
                                   <HighlightedContent content={msg.content} matchedText={msg.matched_text} />
@@ -1431,7 +1445,11 @@ function DashboardTab() {
                               <CategoryTag>{msg.source_type}</CategoryTag>
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap overflow-hidden">
-                              {msg.matched_rule_group_name && (
+                              {isImageSpamFlag(msg) ? (
+                                <span title={`${IMAGE_SPAM_GROUP_NAME}: ${IMAGE_SPAM_EXPLANATION}`}>
+                                  <CategoryTag icon={<Image className="h-3 w-3" aria-hidden="true" />}>Image spam</CategoryTag>
+                                </span>
+                              ) : msg.matched_rule_group_name && (
                                 <span className="px-1.5 py-0.5 rounded bg-danger-subtle text-danger text-[10px] font-medium">
                                   {msg.matched_rule_group_name}
                                 </span>
@@ -1875,6 +1893,7 @@ function RuleListPreview({ groupId, rules }: RuleListPreviewProps) {
 // ─── Configuration Tab ────────────────────────────────────────────────
 
 function ConfigurationTab() {
+  const [, setSearchParams] = useSearchParams()
   const [groups, setGroups] = useState<RuleGroup[]>([])
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null)
   const [expandedRuleLists, setExpandedRuleLists] = useState<Record<string, boolean>>({})
@@ -2141,6 +2160,28 @@ function ConfigurationTab() {
       ) : (
         <div className="space-y-2">
           {groups.map(group => {
+            if (group.id === IMAGE_SPAM_GROUP_ID) {
+              return (
+                <div key={group.id} className="bg-card border border-border rounded-lg p-4 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-medium text-foreground">{IMAGE_SPAM_GROUP_NAME}</h3>
+                    <CategoryTag icon={<Image className="h-3 w-3" aria-hidden="true" />}>System detector</CategoryTag>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{IMAGE_SPAM_EXPLANATION}</p>
+                  <p className="text-xs text-muted-foreground">
+                    Uses image bytes, not regex rules. Enable protection and configure timeouts separately
+                    for each server in Server Settings. This group identifies flags and cannot be edited or deleted.
+                  </p>
+                  <Button
+                    emphasis="outline"
+                    size="compact"
+                    onClick={() => setSearchParams({ tab: 'server-settings' }, { replace: true })}
+                  >
+                    Configure in Server Settings
+                  </Button>
+                </div>
+              )
+            }
             const isExpanded = expandedGroup === group.id
             const rules = groupRules[group.id] || []
             const ruleForm = newRuleForms[group.id] || { pattern: '', type: 'regex' as const, description: '' }
@@ -2522,6 +2563,8 @@ function ConfigurationTab() {
 interface NotificationConfig {
   actions_log_channel_id: string | null
   user_feedback_channel_id: string | null
+  image_spam_enabled: boolean
+  image_spam_timeout_seconds: number
 }
 
 interface SearchableChannelSelectProps {
@@ -2529,6 +2572,7 @@ interface SearchableChannelSelectProps {
   channels: ServerChannel[]
   noneLabel: string
   onChange: (value: string | null) => void
+  disabled?: boolean
 }
 
 function SearchableChannelSelect({
@@ -2536,6 +2580,7 @@ function SearchableChannelSelect({
   channels,
   noneLabel,
   onChange,
+  disabled = false,
 }: SearchableChannelSelectProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -2627,6 +2672,7 @@ function SearchableChannelSelect({
       <button
         ref={triggerRef}
         type="button"
+        disabled={disabled}
         onClick={() => setIsOpen(prev => !prev)}
         className="w-full px-2 py-1.5 text-sm rounded border border-border bg-background text-left text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/30 flex items-center gap-2"
         aria-expanded={isOpen}
@@ -2637,7 +2683,7 @@ function SearchableChannelSelect({
         <ChevronDown className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
-      {isOpen && (
+      {isOpen && !disabled && (
         createPortal(
           <div
             ref={menuRef}
@@ -2695,6 +2741,8 @@ function ServerSettingsTab() {
   const [channelsByGuild, setChannelsByGuild] = useState<Record<string, ServerChannel[]>>({})
   const [notifByGuild, setNotifByGuild] = useState<Record<string, NotificationConfig>>({})
   const [savingNotif, setSavingNotif] = useState<string | null>(null)
+  const [notifErrors, setNotifErrors] = useState<Record<string, string>>({})
+  const [savedNotif, setSavedNotif] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [togglingId, setTogglingId] = useState<string | null>(null)
   const [expandedServers, setExpandedServers] = useState<Set<string>>(new Set())
@@ -2727,31 +2775,34 @@ function ServerSettingsTab() {
   const loadNotificationConfig = useCallback(async (guildId: string) => {
     if (notifByGuild[guildId]) return
     try {
-      const res = await apiClient.get(`/api/guardian/servers/${guildId}/notification-channels`)
+      const res = await dedupedGet<NotificationConfig>(`/api/guardian/servers/${guildId}/notification-channels`)
       setNotifByGuild(prev => ({
         ...prev,
         [guildId]: {
           actions_log_channel_id: res.data.actions_log_channel_id || null,
           user_feedback_channel_id: res.data.user_feedback_channel_id || null,
+          image_spam_enabled: res.data.image_spam_enabled ?? false,
+          image_spam_timeout_seconds: res.data.image_spam_timeout_seconds ?? 60,
         },
       }))
+      setNotifErrors(prev => ({ ...prev, [guildId]: '' }))
     } catch (err) {
       console.error(`Failed to load notification config for ${guildId}:`, err)
-      setNotifByGuild(prev => ({ ...prev, [guildId]: { actions_log_channel_id: null, user_feedback_channel_id: null } }))
+      setNotifErrors(prev => ({ ...prev, [guildId]: 'Could not load server settings. Retry before making changes.' }))
     }
   }, [notifByGuild])
 
   const updateNotificationField = (
     guildId: string,
-    field: 'actions_log_channel_id' | 'user_feedback_channel_id',
-    value: string | null,
+    updates: Partial<NotificationConfig>,
   ) => {
+    if (!notifByGuild[guildId]) return
+    setSavedNotif(null)
     setNotifByGuild(prev => ({
       ...prev,
       [guildId]: {
-        actions_log_channel_id: prev[guildId]?.actions_log_channel_id ?? null,
-        user_feedback_channel_id: prev[guildId]?.user_feedback_channel_id ?? null,
-        [field]: value,
+        ...prev[guildId],
+        ...updates,
       },
     }))
   }
@@ -2759,15 +2810,25 @@ function ServerSettingsTab() {
   const saveNotificationConfig = async (guildId: string) => {
     const cfg = notifByGuild[guildId]
     if (!cfg) return
+    if (!Number.isInteger(cfg.image_spam_timeout_seconds) ||
+      cfg.image_spam_timeout_seconds < 1 || cfg.image_spam_timeout_seconds > 2419200) {
+      setNotifErrors(prev => ({ ...prev, [guildId]: 'Timeout must be a whole number from 1 to 2419200 seconds (28 days).' }))
+      return
+    }
     setSavingNotif(guildId)
+    setSavedNotif(null)
+    setNotifErrors(prev => ({ ...prev, [guildId]: '' }))
     try {
       await apiClient.put(`/api/guardian/servers/${guildId}/notification-channels`, {
         actions_log_channel_id: cfg.actions_log_channel_id,
         user_feedback_channel_id: cfg.user_feedback_channel_id,
+        image_spam_enabled: cfg.image_spam_enabled,
+        image_spam_timeout_seconds: cfg.image_spam_timeout_seconds,
       })
+      setSavedNotif(guildId)
     } catch (err) {
       console.error('Failed to save notification config:', err)
-      alert(`Failed to save: ${err instanceof Error ? err.message : 'unknown error'}`)
+      setNotifErrors(prev => ({ ...prev, [guildId]: `Failed to save: ${err instanceof Error ? err.message : 'unknown error'}` }))
     } finally {
       setSavingNotif(null)
     }
@@ -2884,7 +2945,8 @@ function ServerSettingsTab() {
                         value={notif?.actions_log_channel_id || null}
                         channels={guildChannels}
                         noneLabel="-- None (disabled) --"
-                        onChange={(value) => updateNotificationField(server.guild_id, 'actions_log_channel_id', value)}
+                        disabled={!notif || savingNotif === server.guild_id}
+                        onChange={(value) => updateNotificationField(server.guild_id, { actions_log_channel_id: value })}
                       />
                     </label>
 
@@ -2897,8 +2959,8 @@ function ServerSettingsTab() {
                             emphasis="outline"
                             size="micro"
                             className="ml-auto"
-                            onClick={() => updateNotificationField(server.guild_id, 'user_feedback_channel_id', notif?.actions_log_channel_id || null)}
-                            disabled={!notif?.actions_log_channel_id}
+                            onClick={() => updateNotificationField(server.guild_id, { user_feedback_channel_id: notif?.actions_log_channel_id || null })}
+                            disabled={!notif?.actions_log_channel_id || savingNotif === server.guild_id}
                             title="Reuse the actions log channel above"
                           >
                             Use previous channel
@@ -2908,22 +2970,72 @@ function ServerSettingsTab() {
                           value={notif?.user_feedback_channel_id || null}
                           channels={guildChannels}
                           noneLabel="-- None (falls back to actions log) --"
-                          onChange={(value) => updateNotificationField(server.guild_id, 'user_feedback_channel_id', value)}
+                          disabled={!notif || savingNotif === server.guild_id}
+                          onChange={(value) => updateNotificationField(server.guild_id, { user_feedback_channel_id: value })}
                         />
                       </label>
                     </div>
                   </div>
 
+                  <div className="border-t border-border pt-3 space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h4 className="text-sm font-medium text-foreground">Cross-channel image spam</h4>
+                        <p className="text-xs text-muted-foreground mt-1">
+                          Timeout a user who posts a byte-identical image in two or more monitored channels
+                          within 60 seconds. Deletes all matching messages, including their text and other attachments.
+                          Ignored roles are exempt.
+                        </p>
+                      </div>
+                      <Switch
+                        checked={notif?.image_spam_enabled ?? false}
+                        onCheckedChange={(checked) => updateNotificationField(server.guild_id, { image_spam_enabled: checked })}
+                        disabled={!notif || savingNotif === server.guild_id}
+                        label={`Enable cross-channel image spam protection for ${server.guild_name}`}
+                      />
+                    </div>
+                    <label className="block text-xs">
+                      <span className="block mb-1 font-medium text-muted-foreground">Image spam timeout (seconds)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={2419200}
+                        step={1}
+                        value={notif?.image_spam_timeout_seconds ?? 60}
+                        onChange={event => updateNotificationField(server.guild_id, { image_spam_timeout_seconds: Number(event.target.value) })}
+                        disabled={!notif || savingNotif === server.guild_id}
+                        className="w-full md:w-48 rounded border border-border bg-background px-3 py-2 text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/30"
+                      />
+                    </label>
+                    <p className="text-xs text-muted-foreground">
+                      Off by default. Images up to 10 MiB are compared by SHA-256, not attachment ID.
+                      Settings take up to 60 seconds to reach the bot. Manage Messages and Moderate Members permissions are required.
+                    </p>
+                  </div>
+
+                  {notifErrors[server.guild_id] && (
+                    <div role="alert" className="text-sm text-danger">
+                      {notifErrors[server.guild_id]}
+                      {!notif && (
+                        <Button emphasis="outline" size="compact" className="ml-2" onClick={() => loadNotificationConfig(server.guild_id)}>
+                          Retry settings
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {savedNotif === server.guild_id && (
+                    <p role="status" className="text-xs text-success">Server settings saved.</p>
+                  )}
                   <div className="flex justify-end">
                     <Button
                       intent="primary"
                       size="compact"
                       onClick={() => saveNotificationConfig(server.guild_id)}
-                      disabled={!notif}
+                      disabled={!notif || savingNotif !== null}
                       loading={savingNotif === server.guild_id}
                       icon={<Check className="h-3.5 w-3.5" />}
                     >
-                      Save channels
+                      Save server settings
                     </Button>
                   </div>
                 </div>

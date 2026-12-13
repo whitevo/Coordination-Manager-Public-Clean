@@ -14,6 +14,7 @@ import {
   resolveActiveFilter,
   resolveActiveSortState,
   resolveEffectiveTagModes,
+  restoreMailboxShowAllFilter,
 } from '../mailbox-filters'
 
 describe('buildDefaultMailboxFilterState', () => {
@@ -57,6 +58,54 @@ describe('filter limits', () => {
 
     state.filters = [state.filters[0]]
     expect(canDeleteMailboxFilter(state)).toBe(false)
+  })
+})
+
+describe('restoreMailboxShowAllFilter', () => {
+  it('restores a missing Show All with loaded user tags without mutating the source', () => {
+    const state = buildDefaultMailboxFilterState(['tag-a'])
+    state.filters = state.filters.slice(1)
+    const originalFilters = [...state.filters]
+
+    const restored = restoreMailboxShowAllFilter({
+      state, userTagIds: ['tag-a'], primaryFilterId: 'preset-hide-read',
+    })
+
+    expect(restored.filters[0]).toEqual(buildDefaultMailboxFilterState(['tag-a']).filters[0])
+    expect(restored.filters.slice(1)).toEqual(originalFilters)
+    expect(restored.activeFilterId).toBe(MAILBOX_DEFAULT_FILTER_ID)
+    expect(state.filters).toEqual(originalFilters)
+  })
+
+  it('preserves the primary filter when recovering at the filter limit', () => {
+    const state = buildDefaultMailboxFilterState([])
+    state.filters = Array.from({ length: MAILBOX_MAX_FILTERS }, (_, index) =>
+      buildCustomMailboxFilter(`Custom ${index}`, [])
+    )
+    const primary = state.filters.at(-1)!
+    const removed = state.filters.at(-2)!
+
+    const restored = restoreMailboxShowAllFilter({
+      state, userTagIds: [], primaryFilterId: primary.id,
+    })
+
+    expect(restored.filters).toHaveLength(MAILBOX_MAX_FILTERS)
+    expect(restored.filters[0].id).toBe(MAILBOX_DEFAULT_FILTER_ID)
+    expect(restored.filters).toContain(primary)
+    expect(restored.filters).not.toContain(removed)
+    expect(state.filters).toHaveLength(MAILBOX_MAX_FILTERS)
+  })
+
+  it('preserves an existing Show All filter configuration', () => {
+    const state = buildDefaultMailboxFilterState([])
+    state.filters[0].sort = state.filters[1].sort
+
+    const restored = restoreMailboxShowAllFilter({
+      state, userTagIds: [], primaryFilterId: 'preset-hide-read',
+    })
+
+    expect(restored.filters).toEqual(state.filters)
+    expect(restored.activeFilterId).toBe(MAILBOX_DEFAULT_FILTER_ID)
   })
 })
 

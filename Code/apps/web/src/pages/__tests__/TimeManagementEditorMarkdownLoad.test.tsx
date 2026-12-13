@@ -46,6 +46,7 @@ const STORED_MARKDOWN =
   '- [x] checked task\n' +
   '- bullet item\n\n' +
   '[link label](https://example.com)\n\n' +
+  '[Open source email](/mailbox?tab=mailbox&message=22222222-2222-4222-8222-222222222222)\n\n' +
   ':::details\n\n' +
   ':::detailsSummary\nCollapsed title\n\n' +
   ':::\n\n' +
@@ -160,6 +161,10 @@ describe('MarkdownComposer loads stored markdown as rendered nodes', () => {
     const anchor = editor.querySelector('a[href="https://example.com"]')
     expect(anchor).toBeTruthy()
     expect(editor.textContent ?? '').not.toContain('[link label](https://example.com)')
+    const sourceLink = editor.querySelector('a[href="/mailbox?tab=mailbox&message=22222222-2222-4222-8222-222222222222"]')
+    expect(sourceLink).toBeTruthy()
+    expect(sourceLink?.getAttribute('target')).toBe('_blank')
+    expect(editor.textContent ?? '').not.toContain('[Open source email](')
 
     // Details block rendered with summary and content nodes
     expect(editor.querySelector("[data-type='details'], details")).toBeTruthy()

@@ -4,14 +4,14 @@ import { ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Calendar, ExternalLi
 import { Link, useSearchParams } from 'react-router-dom'
 import { apiClient, dedupedGet } from '../lib/api-client'
 import { computeDayLayout } from '../lib/calendarOverlapLayout'
-import { downloadICSFile, buildOutlookCalendarUrl, isSafeUrl, resolveMeetingTitle } from '../lib/calendar-utils'
+import { downloadICSFile, buildOutlookCalendarUrl, resolveMeetingTitle } from '../lib/calendar-utils'
 import { useAuth } from '../contexts/AuthContext'
 import { useToast } from '../components/Toast'
 import TimezoneSelector from '../components/TimezoneSelector'
 import { useTimezones } from '../lib/use-timezones'
 import { findTimezone, convertUtcTimeToTimezone, convertUtcTimeToTimezoneOnDate, getCurrentTimeInTimezone, detectDstTransitions, type DstTransition } from '../lib/timezone-data'
 import { subscribePublicEventsSync } from '../lib/public-events-sync'
-import { expandRecurringPublicEvents, type PublicEvent } from '../lib/recurrence'
+import { expandRecurringPublicEvents, getPublicEventShareId, type PublicEvent } from '../lib/recurrence'
 import EventFlagPanel, { type EventModerationTarget } from '../components/EventFlagPanel'
 import { Dialog } from '../components/ui/Dialog'
 import { IconButton } from '../components/ui/IconButton'
@@ -22,8 +22,10 @@ import {
   type EventNetworkRule as NetworkRule, type EventNetworkAssignment,
   type EventNetworkCatalog, type EventNetworkSource,
 } from '@/lib/event-network-relations'
-import { isAxiosError } from 'axios'
+import { isAxiosError, type AxiosResponse } from 'axios'
 import { stripHtmlTags } from '../lib/strip-html-tags'
+import { MarkdownComposer } from '@/components/lazy-time-management-editor'
+import { getEventLocationDisplay } from '@/lib/event-location'
 
 /** Strip HTML tags from text and render URLs as clickable links with copy buttons */
 function LinkifyText({ text }: { text: string }) {
@@ -64,11 +66,6 @@ function LinkifyText({ text }: { text: string }) {
 }
 
 const SLOT_HEIGHT = 48
-
-/** Strip the "coord_" prefix and any "__occ__<timestamp>" recurrence suffix to recover the underlying meeting/event id */
-function getBaseEventId(id: string): string {
-  return id.replace(/__occ__.*$/, '').replace(/^coord_/, '')
-}
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -186,6 +183,7 @@ export default function EventsCalendarPage() {
   const [rawEvents, setRawEvents] = useState<PublicEvent[]>([])
   const [loading, setLoading] = useState(true)
   const [selectedEvent, setSelectedEvent] = useState<GroupedPublicEvent | null>(null)
+  const selectedEventLocation = selectedEvent ? getEventLocationDisplay(selectedEvent) : null
   const [flagPanelEvent, setFlagPanelEvent] = useState<GroupedPublicEvent | null>(null)
   const [selectedEventSourcesExpanded, setSelectedEventSourcesExpanded] = useState(false)
   const [copiedLink, setCopiedLink] = useState(false)
@@ -346,9 +344,10 @@ export default function EventsCalendarPage() {
 
   const fetchNetworkData = useCallback(async () => {
     setLoadingNetworks(true)
-    const read = async <T,>(path: string, label: string) => {
+    const read = async <T extends object,>(path: string, label: string, fields: readonly (keyof T)[]) => {
+      let response: AxiosResponse<T>
       try {
-        return await dedupedGet<T>(path)
+        response = await dedupedGet<T>(path)
       } catch (error) {
         const detail = isAxiosError<{ message?: string; error?: string }>(error)
           ? error.response?.data?.message || error.response?.data?.error || error.message
@@ -356,17 +355,21 @@ export default function EventsCalendarPage() {
         const status = isAxiosError(error) && error.response ? `, HTTP ${error.response.status}` : ''
         throw new Error(`Network filters could not be loaded (${label}${status}): ${detail}`, { cause: error })
       }
+      for (const field of fields) {
+        if (!response.data || typeof response.data !== 'object' || !Array.isArray(response.data[field])) {
+          const status = response.status ? `, HTTP ${response.status}` : ''
+          throw new Error(`Network filters could not be loaded (${label}${status}): Invalid network catalog response; expected "${String(field)}" to be an array`)
+        }
+      }
+      return response
     }
     try {
       const [nRes, mRes, rRes, aRes] = await Promise.all([
-        read<Pick<EventNetworkCatalog, 'networks'>>('/api/network-relations/networks', 'networks'),
-        read<Pick<EventNetworkCatalog, 'mappings'>>('/api/network-relations/mappings', 'direct mappings'),
-        read<Pick<EventNetworkCatalog, 'rules'>>('/api/network-relations/rules', 'matching rules'),
-        read<Pick<EventNetworkCatalog, 'assignments' | 'sources'>>('/api/network-relations/assignments', 'assignments and sources'),
+        read<Pick<EventNetworkCatalog, 'networks'>>('/api/network-relations/networks', 'networks', ['networks']),
+        read<Pick<EventNetworkCatalog, 'mappings'>>('/api/network-relations/mappings', 'direct mappings', ['mappings']),
+        read<Pick<EventNetworkCatalog, 'rules'>>('/api/network-relations/rules', 'matching rules', ['rules']),
+        read<Pick<EventNetworkCatalog, 'assignments' | 'sources'>>('/api/network-relations/assignments', 'assignments and sources', ['assignments', 'sources']),
       ])
-      if (![nRes.data.networks, mRes.data.mappings, rRes.data.rules, aRes.data.assignments, aRes.data.sources].every(Array.isArray)) {
-        throw new Error('Invalid network catalog response')
-      }
       for (const rule of rRes.data.rules || []) {
         if (rule.match_type === 'regex') new RegExp(rule.pattern, 'i')
       }
@@ -1451,15 +1454,13 @@ export default function EventsCalendarPage() {
               )}
 
               {selectedEvent.description && (
-                <p className="text-muted-foreground text-xs whitespace-pre-wrap break-all border-l-2 border-border pl-3 py-1">
-                  <LinkifyText text={selectedEvent.description} />
-                </p>
+                <MarkdownComposer value={stripHtmlTags(selectedEvent.description)} onChange={() => {}} readOnly showToolbar={false} compact placeholder="" />
               )}
 
-              {isSafeUrl(selectedEvent.meeting_link) && (
+              {selectedEventLocation?.meeting_link && (
                 <div className="flex items-center gap-2">
                   <a
-                    href={selectedEvent.meeting_link ?? undefined}
+                    href={selectedEventLocation.meeting_link}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="flex items-center gap-1.5 text-primary hover:underline text-sm font-medium min-w-0 break-all"
@@ -1469,16 +1470,16 @@ export default function EventsCalendarPage() {
                   </a>
                   <IconButton
                     label="Copy link"
-                    onClick={() => { navigator.clipboard.writeText(selectedEvent.meeting_link!); setCopiedLink(true); setTimeout(() => setCopiedLink(false), 2000) }}
+                    onClick={() => { navigator.clipboard.writeText(selectedEventLocation.meeting_link!); setCopiedLink(true); setTimeout(() => setCopiedLink(false), 2000) }}
                     icon={copiedLink ? <Check className="w-3.5 h-3.5 text-success" /> : <Copy className="w-3.5 h-3.5" />}
                   />
                 </div>
               )}
 
-              {selectedEvent.location && (
+              {selectedEventLocation?.location && (
                 <div className="text-xs text-muted-foreground">
                   <span className="mr-1">📍</span>
-                  <LinkifyText text={selectedEvent.location} />
+                  <LinkifyText text={selectedEventLocation.location} />
                 </div>
               )}
 
@@ -1510,7 +1511,50 @@ export default function EventsCalendarPage() {
               </div>
 
               {/* Add to Calendar buttons */}
-              <div className="flex items-center gap-2 border-t border-border pt-3 mt-3">
+              <div className="border-t border-border pt-3 mt-3">
+                <p className="mb-2 text-sm text-muted-foreground">Add to</p>
+                <div className="flex flex-wrap items-center gap-2">
+                {googleOAuthSources.length === 1 ? (
+                  <Button
+                    intent="primary"
+                    icon={<CalendarPlus className="w-4 h-4" />}
+                    onClick={() => handleSyncToGoogle({
+                      title: resolveMeetingTitle({ title: selectedEvent.title, calendarTitle: selectedEvent.calendar_title }), description: selectedEvent.description,
+                      start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
+                      meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
+                    })}
+                    disabled={syncingToGoogle}
+                    className="flex-1"
+                    title={`Add to ${googleOAuthSources[0].display_name}`}
+                  >
+                    {syncingToGoogle ? 'Syncing...' : 'Google'}
+                  </Button>
+                ) : googleOAuthSources.length > 1 ? (
+                  <Button
+                    intent="primary"
+                    icon={<CalendarPlus className="w-4 h-4" />}
+                    onClick={() => setShowGoogleSyncPicker({
+                      title: resolveMeetingTitle({ title: selectedEvent.title, calendarTitle: selectedEvent.calendar_title }), description: selectedEvent.description,
+                      start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
+                      meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
+                    })}
+                    className="flex-1"
+                    title="Choose which Google Calendar to add to"
+                  >
+                    Google
+                  </Button>
+                ) : (
+                  <a
+                    href={`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(resolveMeetingTitle({ title: selectedEvent.title, calendarTitle: selectedEvent.calendar_title }))}&dates=${new Date(selectedEvent.start_time).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}/${new Date(selectedEvent.end_time).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}${selectedEvent.description ? `&details=${encodeURIComponent(selectedEvent.description)}` : ''}${selectedEvent.location ? `&location=${encodeURIComponent(selectedEvent.location)}` : selectedEvent.meeting_link ? `&location=${encodeURIComponent(selectedEvent.meeting_link)}` : ''}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:opacity-90 transition-colors"
+                    title="Add to Google Calendar"
+                  >
+                    <CalendarPlus className="w-4 h-4" />
+                    Google
+                  </a>
+                )}
                 <a
                   href={buildOutlookCalendarUrl({
                     title: resolveMeetingTitle({ title: selectedEvent.title, calendarTitle: selectedEvent.calendar_title }),
@@ -1542,53 +1586,13 @@ export default function EventsCalendarPage() {
                 >
                   .ics
                 </Button>
-                {googleOAuthSources.length === 1 ? (
-                  <Button
-                    intent="primary"
-                    icon={<CalendarPlus className="w-4 h-4" />}
-                    onClick={() => handleSyncToGoogle({
-                      title: resolveMeetingTitle({ title: selectedEvent.title, calendarTitle: selectedEvent.calendar_title }), description: selectedEvent.description,
-                      start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
-                      meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
-                    })}
-                    disabled={syncingToGoogle}
-                    className="flex-1"
-                    title={`Add to ${googleOAuthSources[0].display_name}`}
-                  >
-                    {syncingToGoogle ? 'Syncing...' : 'Add to Google'}
-                  </Button>
-                ) : googleOAuthSources.length > 1 ? (
-                  <Button
-                    intent="primary"
-                    icon={<CalendarPlus className="w-4 h-4" />}
-                    onClick={() => setShowGoogleSyncPicker({
-                      title: resolveMeetingTitle({ title: selectedEvent.title, calendarTitle: selectedEvent.calendar_title }), description: selectedEvent.description,
-                      start_time: selectedEvent.start_time, end_time: selectedEvent.end_time,
-                      meeting_link: selectedEvent.meeting_link, location: selectedEvent.location,
-                    })}
-                    className="flex-1"
-                    title="Choose which Google Calendar to add to"
-                  >
-                    Add to Google
-                  </Button>
-                ) : (
-                  <a
-                    href={`https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(resolveMeetingTitle({ title: selectedEvent.title, calendarTitle: selectedEvent.calendar_title }))}&dates=${new Date(selectedEvent.start_time).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}/${new Date(selectedEvent.end_time).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')}${selectedEvent.description ? `&details=${encodeURIComponent(selectedEvent.description)}` : ''}${selectedEvent.location ? `&location=${encodeURIComponent(selectedEvent.location)}` : selectedEvent.meeting_link ? `&location=${encodeURIComponent(selectedEvent.meeting_link)}` : ''}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:opacity-90 transition-colors"
-                    title="Add to Google Calendar"
-                  >
-                    <CalendarPlus className="w-4 h-4" />
-                    Google Calendar
-                  </a>
-                )}
+                </div>
               </div>
 
               {/* Meeting page link -- shareable landing page for this single event */}
               <div className="mt-2">
                 <Link
-                  to={`/meeting/${getBaseEventId(selectedEvent.id)}`}
+                  to={`/meeting/${getPublicEventShareId(selectedEvent)}`}
                   className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-sm font-medium text-info bg-info-subtle hover:bg-info-muted transition-colors w-full"
                 >
                   <ExternalLink className="w-4 h-4" />

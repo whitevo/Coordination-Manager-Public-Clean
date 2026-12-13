@@ -15,6 +15,11 @@ const mockNot = vi.fn()
 const mockSingle = vi.fn()
 const mockMaybeSingle = vi.fn()
 const mockOrder = vi.fn()
+const mockFindSuccessor = vi.fn()
+
+vi.mock('../../services/public-event-successor.js', () => ({
+  findPublicEventSuccessor: (...args: unknown[]) => mockFindSuccessor(...args),
+}))
 
 function createChain() {
   return {
@@ -87,6 +92,7 @@ describe('Meetings Routes', () => {
     mockOrder.mockReturnThis()
     mockSingle.mockResolvedValue({ data: null, error: null })
     mockMaybeSingle.mockResolvedValue({ data: null, error: null })
+    mockFindSuccessor.mockResolvedValue(null)
     mockHasCalendarEditPermission.mockReturnValue({ isCreator: true, canEdit: true })
     mockHasCalendarEditPermissionAsync.mockResolvedValue({ isCreator: true, canEdit: true })
     await createApp()
@@ -254,6 +260,69 @@ describe('Meetings Routes', () => {
   // ─── GET /api/meetings/single/:meetingId ──────────────────
 
   describe('GET /single/:meetingId', () => {
+    it('keeps an ongoing event until its end, then uses a matching upcoming event with the original share ID', async () => {
+      vi.useFakeTimers()
+      const id = '11111111-1111-4111-8111-111111111111'
+      const original = {
+        id, user_id: MOCK_USER_ID, title: 'Original', description: null, location: 'Room 4',
+        meeting_link: null, start_time: '2026-09-14T10:00:00Z', end_time: '2026-09-14T11:00:00Z',
+        source_type: 'manual', source_id: null, is_public: true, recurrence_rule: null, recurrence_id: null,
+        series_id: null, original_start_time: null,
+      }
+      const next = { ...original, id: '22222222-2222-4222-8222-222222222222', title: 'Next', start_time: '2026-09-21T10:00:00Z', end_time: '2026-09-21T11:00:00Z' }
+      mockFindSuccessor.mockResolvedValue({ kind: 'event', event: next, match: 'location' })
+      try {
+        vi.setSystemTime(new Date('2026-09-14T10:30:00Z'))
+        mockSingle.mockResolvedValueOnce({ data: null, error: { code: 'PGRST116' } }).mockResolvedValueOnce({ data: original, error: null })
+        const ongoing = await request(app).get(`/api/meetings/single/${id}`)
+        expect(ongoing.body.meeting.title).toBe('Original')
+        expect(mockFindSuccessor).not.toHaveBeenCalled()
+
+        vi.setSystemTime(new Date('2026-09-14T11:00:00Z'))
+        mockSingle.mockResolvedValueOnce({ data: null, error: { code: 'PGRST116' } }).mockResolvedValueOnce({ data: original, error: null })
+        const ended = await request(app).get(`/api/meetings/single/${id}`)
+        expect(ended.body.meeting).toMatchObject({ title: 'Next', share_id: id, occurrence_resolution: 'location' })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('resolves an ended public calendar meeting to a public event without changing the shared ID', async () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-09-14T11:00:00Z'))
+      const id = '11111111-1111-4111-8111-111111111111'
+      const next = {
+        id: '22222222-2222-4222-8222-222222222222', user_id: MOCK_USER_ID,
+        title: 'Next event', description: null, meeting_link: 'https://example.com/room', location: null,
+        start_time: '2026-09-21T10:00:00Z', end_time: '2026-09-21T11:00:00Z',
+        source_type: 'manual', source_id: null, is_public: true, recurrence_rule: null, recurrence_id: null,
+        series_id: null, original_start_time: null,
+      }
+      mockSingle.mockResolvedValueOnce({ data: {
+        id, title: 'Original', start_time: '2026-09-14T10:00:00Z', end_time: '2026-09-14T11:00:00Z',
+        duration_minutes: 60, meeting_link: next.meeting_link, calendars: { hash: 'public', title: 'Public', visibility: 'public' },
+      }, error: null })
+      mockFindSuccessor.mockResolvedValue({ kind: 'event', event: next, match: 'location' })
+      try {
+        const res = await request(app).get(`/api/meetings/single/${id}`)
+        expect(res.body.meeting).toMatchObject({ id: next.id, share_id: id, title: next.title, occurrence_resolution: 'location' })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('surfaces successor lookup failures instead of reporting that no future event exists', async () => {
+      mockSingle.mockResolvedValueOnce({ data: {
+        id: '11111111-1111-4111-8111-111111111111', title: 'Original',
+        start_time: '2020-09-14T10:00:00Z', end_time: '2020-09-14T11:00:00Z',
+        meeting_link: 'https://example.com/room', calendars: { visibility: 'public' },
+      }, error: null })
+      mockFindSuccessor.mockRejectedValueOnce(new Error('Storage unavailable'))
+      const res = await request(app).get('/api/meetings/single/11111111-1111-4111-8111-111111111111')
+      expect(res.status).toBe(500)
+      expect(res.body).not.toHaveProperty('meeting')
+    })
+
     it('returns a meeting with calendar info', async () => {
       mockSingle.mockResolvedValue({
         data: {
@@ -320,7 +389,7 @@ describe('Meetings Routes', () => {
 
       // First .single() call is the `meetings` lookup (miss), second is `user_events` (hit)
       mockSingle
-        .mockResolvedValueOnce({ data: null, error: { message: 'not found' } })
+        .mockResolvedValueOnce({ data: null, error: { code: 'PGRST116', message: 'not found' } })
         .mockResolvedValueOnce({
           data: {
             id: '7a711d84-b261-434f-9997-260279b04c6e',
@@ -359,7 +428,7 @@ describe('Meetings Routes', () => {
       vi.setSystemTime(new Date('2026-09-13T12:00:00Z'))
 
       mockSingle
-        .mockResolvedValueOnce({ data: null, error: { message: 'not found' } })
+        .mockResolvedValueOnce({ data: null, error: { code: 'PGRST116', message: 'not found' } })
         .mockResolvedValueOnce({
           data: {
             id: '7a711d84-b261-434f-9997-260279b04c6e',
@@ -391,6 +460,127 @@ describe('Meetings Routes', () => {
       expect(res.body.meeting.end_time).toBe('2026-09-14T18:30:00.000Z')
 
       vi.useRealTimers()
+    })
+
+    const seriesId = '30000000-0000-4000-8000-000000000001'
+    const latestId = '20000000-0000-4000-8000-000000000002'
+    const historyId = '20000000-0000-4000-8000-000000000001'
+    const latest = {
+      id: latestId,
+      user_id: MOCK_USER_ID,
+      title: 'Updated recurring meeting',
+      description: 'Latest agenda',
+      meeting_link: 'https://example.com/latest',
+      location: 'Room 2',
+      start_time: '2026-09-07T10:00:00Z',
+      end_time: '2026-09-07T11:00:00Z',
+      is_public: true,
+      source_type: 'manual',
+      source_id: null,
+      recurrence_id: seriesId,
+      recurrence_rule: { type: 'weekly', endType: 'whenCompleted' },
+    }
+    const series = {
+      id: seriesId,
+      user_id: MOCK_USER_ID,
+      latest_event_id: latestId,
+      status: 'active',
+      anchor_start: latest.start_time,
+      recurrence_rule: latest.recurrence_rule,
+    }
+
+    it.each([historyId, latestId, seriesId])('resolves existing occurrence and canonical URLs to the same public series: %s', async (linkId) => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-09-13T12:00:00Z'))
+      try {
+        mockSingle.mockResolvedValueOnce({ data: null, error: null })
+          .mockResolvedValueOnce({
+            data: linkId === seriesId ? null : { ...latest, id: linkId },
+            error: linkId === seriesId ? { code: 'PGRST116' } : null,
+          })
+        mockMaybeSingle.mockResolvedValueOnce({ data: series, error: null })
+          .mockResolvedValueOnce({ data: latest, error: null })
+
+        const res = await request(app).get(`/api/meetings/single/${linkId}`)
+        expect(res.status).toBe(200)
+        expect(res.body.meeting).toMatchObject({
+          id: latestId,
+          share_id: seriesId,
+          is_recurring: true,
+          title: latest.title,
+          description: latest.description,
+          meeting_link: latest.meeting_link,
+          location: latest.location,
+          start_time: '2026-09-14T10:00:00.000Z',
+          end_time: '2026-09-14T11:00:00.000Z',
+        })
+        expect(mockEq).toHaveBeenCalledWith('recurrence_id', seriesId)
+        expect(mockEq).toHaveBeenCalledWith('user_id', MOCK_USER_ID)
+        expect(mockEq).toHaveBeenCalledWith('is_public', true)
+        expect(res.body.meeting).not.toHaveProperty('user_id')
+        expect(res.body.meeting).not.toHaveProperty('recurrence_rule')
+        expect(mockInsert).not.toHaveBeenCalled()
+        expect(mockUpdate).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('stops advancing a completed conditional recurrence', async () => {
+      mockSingle.mockResolvedValueOnce({ data: null, error: null })
+        .mockResolvedValueOnce({ data: latest, error: null })
+      mockMaybeSingle.mockResolvedValueOnce({ data: { ...series, status: 'completed' }, error: null })
+        .mockResolvedValueOnce({ data: latest, error: null })
+      const res = await request(app).get(`/api/meetings/single/${latestId}`)
+      expect(res.status).toBe(200)
+      expect(res.body.meeting).toMatchObject({ start_time: latest.start_time, is_recurring: false })
+    })
+
+    it('does not expose a private latest occurrence through a public historical URL', async () => {
+      mockSingle.mockResolvedValueOnce({ data: null, error: null })
+        .mockResolvedValueOnce({ data: latest, error: null })
+      mockMaybeSingle.mockResolvedValueOnce({ data: series, error: null })
+        .mockResolvedValueOnce({ data: null, error: null })
+      const res = await request(app).get(`/api/meetings/single/${historyId}`)
+      expect(res.status).toBe(404)
+      expect(mockEq).toHaveBeenCalledWith('is_public', true)
+    })
+
+    it('surfaces recurrence lookup failures rather than returning stale meeting details', async () => {
+      mockSingle.mockResolvedValueOnce({ data: null, error: null })
+        .mockResolvedValueOnce({ data: latest, error: null })
+      mockMaybeSingle.mockResolvedValueOnce({ data: null, error: { message: 'Storage unavailable' } })
+      const res = await request(app).get(`/api/meetings/single/${historyId}`)
+      expect(res.status).toBe(500)
+      expect(res.body).not.toHaveProperty('meeting')
+    })
+
+    it('resolves an old single-item override URL through its public parent series', async () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-09-13T12:00:00Z'))
+      try {
+        const base = { ...latest, id: historyId, recurrence_id: null, recurrence_rule: { type: 'weekly', endType: 'never' } }
+        const override = {
+          ...base, id: latestId, series_id: historyId, original_start_time: '2026-09-14T10:00:00Z',
+          start_time: '2026-09-15T12:00:00Z', end_time: '2026-09-15T13:30:00Z', recurrence_rule: null,
+          title: 'Rescheduled', description: 'Replacement agenda', location: 'New room', meeting_link: 'https://example.com/moved',
+        }
+        mockSingle.mockResolvedValueOnce({ data: null, error: null })
+          .mockResolvedValueOnce({ data: override, error: null })
+        mockMaybeSingle.mockResolvedValueOnce({ data: base, error: null })
+        mockOrder.mockResolvedValueOnce({ data: [override], error: null })
+        const res = await request(app).get(`/api/meetings/single/${latestId}`)
+        expect(res.status).toBe(200)
+        expect(res.body.meeting).toMatchObject({
+          share_id: historyId, title: override.title, description: override.description,
+          meeting_link: override.meeting_link, location: override.location,
+          start_time: override.start_time, end_time: override.end_time, duration_minutes: 90,
+        })
+        expect(mockEq).toHaveBeenCalledWith('series_id', historyId)
+        expect(mockEq).toHaveBeenCalledWith('user_id', MOCK_USER_ID)
+      } finally {
+        vi.useRealTimers()
+      }
     })
   })
 

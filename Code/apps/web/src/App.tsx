@@ -40,6 +40,7 @@ const MailboxPage = lazy(() => import('./pages/MailboxPage'))
 const LoginPage = lazy(() => import('./pages/auth/LoginPage'))
 const AuthCallbackPage = lazy(() => import('./pages/auth/AuthCallbackPage'))
 const NetworkRelationsPage = lazy(() => import('./pages/NetworkRelationsPage'))
+const SwarmArchivePage = lazy(() => import('./pages/SwarmArchivePage'))
 const SetupPage = lazy(() => import('./pages/SetupPage'))
 
 function App() {
@@ -74,6 +75,7 @@ function App() {
         <Route path="calendar/:hash" element={<CalendarPage key="view" />} />
         <Route path="meeting/:meetingId" element={<MeetingPage />} />
         <Route path="support" element={<SupportPage />} />
+        <Route path="admin/oversight" element={<PlatformOversightPage />} />
         <Route element={<ProtectedRoute><Outlet /></ProtectedRoute>}>
           <Route path="settings" element={<SettingsPage />} />
           <Route path="coordinate-events" element={<CoordinateEventsPage />} />
@@ -84,8 +86,8 @@ function App() {
           <Route path="ai-feedback" element={<AiFeedbackPage />} />
           <Route path="ai-chat" element={<AiChatPage />} />
           <Route path="admin/users" element={<UserListPage />} />
-          <Route path="admin/oversight" element={<PlatformOversightPage />} />
           <Route path="admin/network-relations" element={<NetworkRelationsPage />} />
+          <Route path="admin/swarm-archive" element={<SwarmArchivePage />} />
           <Route path="user-management" element={<UserManagementPage />} />
           <Route path="guardian" element={<GuardianPage />} />
         </Route>

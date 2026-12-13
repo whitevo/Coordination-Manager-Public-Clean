@@ -36,21 +36,23 @@ verification, operations).
 - `pnpm security:premerge` - local gate subset plus latest branch CodeQL run when `gh` CLI is available
 
 The gate verifies governance files, CI workflow directory presence, dependency audit,
-test gate, and gitleaks availability/scanning.
+test gate, and gitleaks availability/scanning. The OSV audit fails when a batch
+response is incomplete or an advisory's severity cannot be classified; review
+unclassified advisories rather than treating them as low severity.
 
 ## Gitleaks modes and baseline
 
 | Mode | Command | When |
 |------|---------|------|
-| Full history (`git`) | `gitleaks detect --source . --verbose` | One-time audit; pre-release |
-| PR delta only | `gitleaks detect --source . --log-opts "origin/main..HEAD"` | CI on every PR |
+| Full history (`git`) | `gitleaks detect --source . --verbose --redact` | One-time audit; pre-release |
+| PR delta only | `gitleaks detect --source . --redact --log-opts "origin/main..HEAD"` | CI on every PR |
 
 CI (`gitleaks.yml`): PR scans base..head, push scans before..sha, weekly cron plus
 `workflow_dispatch` scan full history; all with `--config .gitleaks.toml --redact`.
-| Working tree (`dir`) | `gitleaks detect --source . --no-git` | Pre-commit spot check |
+| Working tree (`dir`) | `gitleaks detect --source . --no-git --redact` | Pre-commit spot check |
 
 Baseline, after first installation:
-1. Run `gitleaks detect --report-path .gitleaks-baseline.json`
+1. Run `gitleaks detect --redact --report-path .gitleaks-baseline.json`
 2. Review findings. Rotate any real secrets. Add false-positive rules to `.gitleaks.toml`.
 3. Commit `.gitleaks-baseline.json` and `.gitleaks.toml`.
 4. Baseline is optional and currently absent; `security-check.ps1` adds

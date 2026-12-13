@@ -253,6 +253,14 @@ Source of truth for route wiring: `Code/apps/web/src/App.tsx`.
 |---|---|---|
 | `/setup` | `Code/apps/web/src/pages/SetupPage.tsx` | Localhost/dev setup wizard (gated via `isSetupAccessible`). |
 
+The Database card reports configuration completeness separately from its live
+connectivity probe. It requires `SUPABASE_URL`, `SUPABASE_KEY`, and the secret key
+selected by `NODE_ENV`: `SUPABASE_SECRET_KEY_LOCALHOST` for development/test, or
+`SUPABASE_SECRET_KEY_PRODUCTION` for production. The other environment's key is
+not required. `SUPABASE_SERVICE_ROLE_KEY` is no longer used as an API fallback.
+A live probe can succeed even if the selected admin key is missing; that
+configuration warning should still be resolved.
+
 ### Fallback Route
 
 | Route | Page File | Purpose |

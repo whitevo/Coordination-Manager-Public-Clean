@@ -31,6 +31,7 @@ import { linkDiscordAccount } from './link-flow.js'
 import type { LinkDeps } from './link-flow.js'
 import { describeOptOutStatus, undoOptOuts } from './optout-flow.js'
 import { createDiscordDeleteDeps, deleteMessages, parseDeleteRequest } from './delete-flow.js'
+import { scheduledEventRoutes } from './scheduled-events.js'
 
 // ─── Config ───────────────────────────────────────────────────────────
 
@@ -476,6 +477,8 @@ app.use((req, res, next) => {
   }
   next()
 })
+
+app.use('/scheduled-events', scheduledEventRoutes(client))
 
 // Sync channels for a user on demand
 app.post('/sync-channels', async (req, res) => {

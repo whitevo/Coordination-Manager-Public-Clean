@@ -4,16 +4,23 @@ import { supabaseAdmin } from '../supabaseClient.js';
 import { optionalAuthMiddleware, authMiddleware, AuthenticatedRequest } from '../middleware/auth.js';
 import { safeErrorMessage } from '../middleware/validation.js';
 import { notifyParticipationChange } from '../services/calendar-notifications.js';
+import { CALENDAR_FORMAT_CHANGED_MESSAGE, isSlotFormatConflict, slotFormatForConfig } from '../services/calendar-format.js';
 
 const router: RouterType = Router();
+
+function formatChangedResponse(res: Response) {
+  return res.status(409).json({ error: 'CALENDAR_FORMAT_CHANGED', message: CALENDAR_FORMAT_CHANGED_MESSAGE, statusCode: 409 });
+}
 
 // Apply optional auth to all routes
 router.use(optionalAuthMiddleware);
 
 // Save/update user availability for a calendar
 // mode: 'add' (default) merges new slots with existing, 'remove' subtracts slots from existing
+// any_week (optional): the calendar type the client computed its slots for; a
+// mismatch with the stored type returns 409 so a stale page cannot write.
 router.post('/', async (req: AuthenticatedRequest, res: Response) => {
-  const { calendar_hash, username, time_slots, mode = 'add' } = req.body;
+  const { calendar_hash, username, time_slots, mode = 'add', any_week } = req.body;
 
   if (!calendar_hash || !username || !time_slots) {
     return res.status(400).json({ error: 'Missing required fields: calendar_hash, username, time_slots' });
@@ -21,6 +28,10 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
 
   if (mode !== 'add' && mode !== 'remove') {
     return res.status(400).json({ error: 'Invalid mode. Must be "add" or "remove"' });
+  }
+
+  if (any_week !== undefined && typeof any_week !== 'boolean') {
+    return res.status(400).json({ error: 'any_week must be a boolean when provided' });
   }
 
   try {
@@ -33,6 +44,11 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
 
     if (calendarError || !calendar) {
       return res.status(404).json({ error: 'Calendar not found' });
+    }
+
+    const slotFormat = slotFormatForConfig(calendar.config);
+    if (typeof any_week === 'boolean' && any_week !== (slotFormat === 'weekly')) {
+      return formatChangedResponse(res);
     }
 
     // Fetch existing availability for this user
@@ -95,6 +111,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
           calendar_id: calendar.id,
           username,
           time_slots: mergedSlots,
+          slot_format: slotFormat,
           updated_at: new Date().toISOString(),
           ...(req.userId ? { user_id: req.userId } : {})
         },
@@ -106,6 +123,7 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
       .single();
 
     if (error) {
+      if (isSlotFormatConflict(error)) return formatChangedResponse(res);
       return res.status(400).json({ error: safeErrorMessage(error) });
     }
 

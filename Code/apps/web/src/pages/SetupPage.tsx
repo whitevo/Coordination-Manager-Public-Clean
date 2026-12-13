@@ -30,6 +30,7 @@ import {
   postDisableFeature,
   getStoredSetupToken,
   storeSetupToken,
+  getRequiredDatabaseKeys,
   type ConfigurePayload,
   type DisableableFeature,
 } from '../lib/setup-api'
@@ -203,15 +204,11 @@ const COMPONENTS: ComponentSpec[] = [
       },
       {
         key: 'SUPABASE_SECRET_KEY_LOCALHOST', label: 'Localhost secret API key', target: 'api', type: 'password',
-        hint: 'Supabase Settings -> API Keys: use localhost_api. Selected unless NODE_ENV=production. Server-only; bypasses RLS.',
+        hint: 'Supabase Settings -> API Keys: use localhost_api. Required unless NODE_ENV=production. Server-only; bypasses RLS.',
       },
       {
         key: 'SUPABASE_SECRET_KEY_PRODUCTION', label: 'Production secret API key', target: 'api', type: 'password',
-        hint: 'Use a separate production_api key on Railway with NODE_ENV=production. Do not copy it to localhost unnecessarily.',
-      },
-      {
-        key: 'SUPABASE_SERVICE_ROLE_KEY', label: 'Legacy key (temporary fallback)', target: 'api', type: 'password',
-        hint: 'Used only when the environment-selected secret setting is absent, never after a rejected new key. Remove after production migration.',
+        hint: 'Required only with NODE_ENV=production. Use a separate production_api key on Railway; it is not needed for local development. Legacy SUPABASE_SERVICE_ROLE_KEY is no longer used.',
       },
     ],
     summary: v => {
@@ -1049,8 +1046,12 @@ function ComponentCard({
   }, [shouldAutoExpand])
 
   // Required + empty -- elevate visually so the user spots gaps fast.
-  const isFullyConfigured = component.fields.length > 0
-    && component.fields.every(f => hasConfiguredField(f))
+  const environment = view === 'production'
+    ? 'production'
+    : values?.api.NODE_ENV?.masked || values?.api.NODE_ENV?.runtime || 'development'
+  const requiredFields = getRequiredFields(component, environment)
+  const isFullyConfigured = requiredFields.length > 0
+    && requiredFields.every(f => hasConfiguredField(f))
   // Required components are "missing" whenever they are not fully configured.
   const isMissingRequired =
     component.required === true
@@ -1253,7 +1254,7 @@ function ComponentCard({
 // ---------------------------------------------------------------------------
 
 /**
- * Returns true when every field of the named component has a non-empty
+ * Returns true when every required field of the named component has a non-empty
  * value recorded in the given production-overrides snapshot. Used to gate
  * visibility of the Authentication (JWT) card -- we only show it once the
  * foundation it depends on (Deployment + Database) has been entered.
@@ -1261,7 +1262,14 @@ function ComponentCard({
 function isComponentFilledInOverrides(componentId: string, overrides: OverridesByTarget): boolean {
   const spec = COMPONENTS.find(c => c.id === componentId)
   if (!spec) return false
-  return spec.fields.every(f => Boolean(overrides[f.target]?.[f.key]?.value))
+  return getRequiredFields(spec, 'production')
+    .every(f => Boolean(overrides[f.target]?.[f.key]?.value))
+}
+
+function getRequiredFields(component: ComponentSpec, environment: string): FieldSpec[] {
+  if (component.id !== 'database') return component.fields
+  const keys = getRequiredDatabaseKeys(environment)
+  return component.fields.filter(f => keys.includes(f.key))
 }
 
 function getEffectiveValues(
@@ -1504,8 +1512,8 @@ function ViewStatusTiles({
         <StatusTile
           label="Database"
           value={values?.api.SUPABASE_URL?.masked || (dbHealthy ? 'configured' : 'not configured')}
-          tone={dbHealthy ? 'good' : 'warn'}
-          sub="Supabase (PostgreSQL)"
+          tone={health.database?.state === 'down' ? 'bad' : dbHealthy ? 'good' : 'warn'}
+          sub={`Supabase (PostgreSQL) - ${healthToLabel(health.database, 'off')}`}
         />
         <StatusTile
           label="Wiki"

@@ -3,6 +3,8 @@ import type { Router as RouterType } from 'express';
 import { supabaseAdmin } from '../supabaseClient.js';
 import { optionalAuthMiddleware, AuthenticatedRequest, hasCalendarEditPermission, hasCalendarEditPermissionAsync } from '../middleware/auth.js';
 import { sanitizeUUID, safeErrorMessage } from '../middleware/validation.js';
+import { PUBLIC_EVENT_FIELDS, PUBLIC_SERIES_FIELDS, resolveConditionalPublicOccurrence, resolveCurrentOccurrence, resolvePublicSeriesOccurrence, type PublicEventOccurrence } from '../services/public-event-occurrence.js';
+import { findPublicEventSuccessor, type PublicSuccessor } from '../services/public-event-successor.js';
 
 /** Ensure a timestamp string has a UTC suffix (meetings table uses plain TIMESTAMP) */
 const ensureUTC = (ts: string) =>
@@ -16,121 +18,52 @@ function describeEventSource(sourceType: string, sourceDisplayName?: string): st
   return 'Manually added';
 }
 
-// ─── Recurrence occurrence resolution ───────────────────────
-// A shared meeting link (/meeting/:id) always points at the series' original
-// row, so a recurring meeting's stored start_time/end_time is only ever the
-// very first occurrence. Recompute the currently-relevant occurrence (the one
-// in progress, or otherwise the next upcoming one) so the shared link stays
-// accurate as the series continues.
-
-interface RecurrenceRule {
-  type?: string;
-  interval?: number;
-  unit?: string;
-  weekDays?: number[];
-  weekOffsetDays?: number;
-  monthWeeks?: number[];
-  endType?: string;
-  endDate?: string;
-  endCount?: number;
-  exceptions?: string[];
+async function publicEventResponse(event: PublicEventOccurrence, shareId: string, isRecurring: boolean, resolution?: string) {
+  let sourceDisplayName: string | undefined;
+  if (event.source_id) {
+    const { data: source, error } = await supabaseAdmin.from('calendar_sources')
+      .select('display_name').eq('id', event.source_id).maybeSingle();
+    if (error) throw error;
+    sourceDisplayName = source?.display_name;
+  }
+  return {
+    id: event.id,
+    share_id: shareId,
+    is_recurring: isRecurring,
+    occurrence_resolution: resolution,
+    kind: 'event',
+    title: event.title,
+    description: event.description,
+    location: event.location,
+    start_time: event.start_time,
+    end_time: event.end_time,
+    duration_minutes: Math.max(0, Math.round((new Date(event.end_time).getTime() - new Date(event.start_time).getTime()) / 60000)),
+    meeting_link: event.meeting_link,
+    source_label: describeEventSource(event.source_type, sourceDisplayName),
+  };
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const RECURRENCE_MAX_LOOKAHEAD_DAYS = 365 * 20;
-
-function getRecurrenceWeekdayIndex(date: Date): number {
-  const jsDay = date.getUTCDay(); // 0=Sun..6=Sat
-  return jsDay === 0 ? 6 : jsDay - 1; // 0=Mon..6=Sun
-}
-
-function getWeekOfMonth(date: Date): number {
-  return Math.floor((date.getUTCDate() - 1) / 7) + 1;
-}
-
-function isRecurringOccurrenceDate(candidate: Date, baseStart: Date, rule: RecurrenceRule): boolean {
-  const dayDiff = Math.floor((candidate.getTime() - baseStart.getTime()) / DAY_MS);
-  if (dayDiff < 0) return false;
-
-  if (rule.type === 'weekly' || rule.type === 'biweekly') {
-    const interval = rule.type === 'biweekly' ? 14 : 7;
-    return dayDiff % interval === 0 && getRecurrenceWeekdayIndex(candidate) === getRecurrenceWeekdayIndex(baseStart);
+async function successorResponse(successor: PublicSuccessor, shareId: string) {
+  if (successor.kind === 'event') {
+    return publicEventResponse(successor.event, shareId, !!successor.event.recurrence_rule?.type && successor.event.recurrence_rule.type !== 'none', successor.match);
   }
-
-  if (rule.type === 'monthly') {
-    return candidate.getUTCDate() === baseStart.getUTCDate();
-  }
-
-  if (rule.type === 'monthlyWeek') {
-    if (getRecurrenceWeekdayIndex(candidate) !== getRecurrenceWeekdayIndex(baseStart)) return false;
-    const allowedWeeks = rule.monthWeeks && rule.monthWeeks.length > 0 ? rule.monthWeeks : [getWeekOfMonth(baseStart)];
-    return allowedWeeks.includes(getWeekOfMonth(candidate));
-  }
-
-  if (rule.type !== 'custom') return false;
-
-  const interval = rule.interval || 1;
-  const unit = rule.unit || 'week';
-  if (unit === 'day') return dayDiff % interval === 0;
-
-  if (unit === 'week') {
-    const allowedWeekDays = rule.weekDays && rule.weekDays.length > 0 ? rule.weekDays : [getRecurrenceWeekdayIndex(baseStart)];
-    // Monday-start week cycles, matching isRecurringOccurrenceDate in web lib/recurrence.ts.
-    const weekDiff = Math.floor((dayDiff + (rule.weekOffsetDays ?? getRecurrenceWeekdayIndex(baseStart))) / 7);
-    return weekDiff % interval === 0 && allowedWeekDays.includes(getRecurrenceWeekdayIndex(candidate));
-  }
-
-  const monthDiff = (candidate.getUTCFullYear() - baseStart.getUTCFullYear()) * 12 + (candidate.getUTCMonth() - baseStart.getUTCMonth());
-  return candidate.getUTCDate() === baseStart.getUTCDate() && monthDiff % interval === 0;
-}
-
-/**
- * Resolve the occurrence of a recurring meeting that should be shown right
- * now: the one currently in progress, else the next upcoming one, else (the
- * series has ended) the final occurrence.
- */
-function resolveCurrentOccurrence(
-  startTime: string,
-  endTime: string,
-  rule: RecurrenceRule | null | undefined,
-  now: Date = new Date()
-): { start: string; end: string } {
-  const baseStart = new Date(ensureUTC(startTime));
-  const baseEnd = new Date(ensureUTC(endTime));
-  const durationMs = baseEnd.getTime() - baseStart.getTime();
-
-  if (!rule || !rule.type || rule.type === 'none' || Number.isNaN(baseStart.getTime()) || !Number.isFinite(durationMs) || durationMs <= 0) {
-    return { start: ensureUTC(startTime), end: ensureUTC(endTime) };
-  }
-
-  const endDate = rule.endType === 'on' && rule.endDate ? new Date(`${rule.endDate}T23:59:59Z`) : null;
-  const exceptionDates = rule.exceptions && rule.exceptions.length > 0 ? new Set(rule.exceptions) : null;
-  const maxCount = rule.endType === 'after' && rule.endCount ? rule.endCount : Infinity;
-
-  let lastOccurrenceStart = baseStart;
-  let matchedCount = 0;
-
-  for (let offset = 0; offset <= RECURRENCE_MAX_LOOKAHEAD_DAYS; offset++) {
-    const candidate = new Date(baseStart.getTime() + offset * DAY_MS);
-    if (endDate && candidate.getTime() > endDate.getTime()) break;
-    if (!isRecurringOccurrenceDate(candidate, baseStart, rule)) continue;
-
-    matchedCount++;
-    if (matchedCount > maxCount) break;
-
-    const dateKey = candidate.toISOString().slice(0, 10);
-    if (exceptionDates && exceptionDates.has(dateKey)) continue;
-
-    lastOccurrenceStart = candidate;
-    const occurrenceEnd = new Date(candidate.getTime() + durationMs);
-    // Currently in progress, or the next one still to come -- this is the occurrence to show.
-    if (occurrenceEnd.getTime() > now.getTime()) {
-      return { start: candidate.toISOString(), end: occurrenceEnd.toISOString() };
-    }
-  }
-
-  // Series has no more occurrences at/after now -- show the last one that occurred.
-  return { start: lastOccurrenceStart.toISOString(), end: new Date(lastOccurrenceStart.getTime() + durationMs).toISOString() };
+  const meeting = successor.meeting;
+  return {
+    id: meeting.id,
+    share_id: shareId,
+    is_recurring: !!meeting.recurrence_rule?.type && meeting.recurrence_rule.type !== 'none',
+    occurrence_resolution: successor.match,
+    kind: 'calendar',
+    title: meeting.title,
+    description: meeting.description,
+    location: null,
+    start_time: meeting.start_time,
+    end_time: meeting.end_time,
+    duration_minutes: meeting.duration_minutes,
+    meeting_link: meeting.meeting_link,
+    calendar_hash: meeting.calendars.hash,
+    calendar_title: meeting.calendars.title,
+  };
 }
 
 const router: RouterType = Router();
@@ -286,17 +219,28 @@ router.get('/single/:meetingId', async (req: AuthenticatedRequest, res: Response
   }
 
   try {
-    const { data: meeting } = await supabaseAdmin
+    const now = new Date();
+    const { data: meeting, error: meetingError } = await supabaseAdmin
       .from('meetings')
       .select('*, calendars!inner(hash, title, visibility)')
       .eq('id', meetingId)
       .single();
+    if (meetingError && meetingError.code !== 'PGRST116') throw meetingError;
 
     if (meeting) {
-      const occurrence = resolveCurrentOccurrence(meeting.start_time, meeting.end_time, meeting.recurrence_rule);
+      const occurrence = resolveCurrentOccurrence(meeting.start_time, meeting.end_time, meeting.recurrence_rule, now);
+      if (!occurrence) return res.status(404).json({ error: 'Meeting not found' });
+      const isPast = new Date(occurrence.end) <= now;
+      if (isPast && meeting.calendars?.visibility === 'public') {
+        const successor = await findPublicEventSuccessor({ id: meeting.id, meeting_link: meeting.meeting_link, location: null }, now);
+        if (successor) return res.json({ meeting: await successorResponse(successor, meeting.id) });
+      }
       return res.json({
         meeting: {
           id: meeting.id,
+          share_id: meeting.id,
+          is_recurring: !!meeting.recurrence_rule?.type && meeting.recurrence_rule.type !== 'none' && new Date(occurrence.end) > now,
+          occurrence_resolution: isPast && meeting.calendars?.visibility === 'public' ? 'none' : undefined,
           kind: 'calendar',
           title: meeting.title,
           description: meeting.description,
@@ -312,47 +256,76 @@ router.get('/single/:meetingId', async (req: AuthenticatedRequest, res: Response
     }
 
     // Fall back to a standalone public event (no parent Coordination Calendar)
-    const { data: event } = await supabaseAdmin
+    const { data: linkedEvent, error: eventError } = await supabaseAdmin
       .from('user_events')
-      .select('id, title, description, meeting_link, location, start_time, end_time, source_type, source_id, is_public, recurrence_rule')
+      .select(PUBLIC_EVENT_FIELDS)
       .eq('id', meetingId)
       .eq('is_public', true)
       .single();
+
+    if (eventError && eventError.code !== 'PGRST116') throw eventError;
+    let event: PublicEventOccurrence | null = linkedEvent;
+    let shareId = event?.series_id || event?.id;
+    let isRecurring = !!event?.recurrence_rule?.type && event.recurrence_rule.type !== 'none';
+
+    if (!event || event.recurrence_id) {
+      const seriesQuery = supabaseAdmin.from('time_item_recurrences')
+        .select(PUBLIC_SERIES_FIELDS)
+        .eq('id', event?.recurrence_id || meetingId);
+      if (event) seriesQuery.eq('user_id', event.user_id);
+      const { data: series, error: seriesError } = await seriesQuery.maybeSingle();
+      if (seriesError) throw seriesError;
+      if (!series && event?.recurrence_id) throw new Error('Public recurrence state is unavailable');
+      if (series) {
+        const { data: latest, error: latestError } = await supabaseAdmin.from('user_events')
+          .select(PUBLIC_EVENT_FIELDS)
+          .eq('id', series.latest_event_id)
+          .eq('recurrence_id', series.id)
+          .eq('user_id', series.user_id)
+          .eq('is_public', true)
+          .maybeSingle();
+        if (latestError) throw latestError;
+        event = latest ? resolveConditionalPublicOccurrence(latest, series, now) : null;
+        shareId = series.id;
+        isRecurring = series.status === 'active';
+      }
+    } else {
+      if (event.series_id) {
+        const { data: base, error: baseError } = await supabaseAdmin.from('user_events')
+          .select(PUBLIC_EVENT_FIELDS)
+          .eq('id', event.series_id)
+          .eq('user_id', event.user_id)
+          .eq('is_public', true)
+          .maybeSingle();
+        if (baseError) throw baseError;
+        event = base;
+      }
+      if (event?.recurrence_rule?.type && event.recurrence_rule.type !== 'none') {
+        const { data: overrides, error: overridesError } = await supabaseAdmin.from('user_events')
+          .select(PUBLIC_EVENT_FIELDS)
+          .eq('series_id', event.id)
+          .eq('user_id', event.user_id)
+          .eq('is_public', true)
+          .order('start_time', { ascending: true });
+        if (overridesError) throw overridesError;
+        shareId = event.id;
+        isRecurring = true;
+        event = resolvePublicSeriesOccurrence(event, overrides || [], now);
+      }
+    }
 
     if (!event) {
       return res.status(404).json({ error: 'Meeting not found' });
     }
 
-    let sourceDisplayName: string | undefined;
-    if (event.source_id) {
-      const { data: source } = await supabaseAdmin
-        .from('calendar_sources')
-        .select('display_name')
-        .eq('id', event.source_id)
-        .maybeSingle();
-      sourceDisplayName = source?.display_name;
+    const isPast = new Date(event.end_time) <= now;
+    if (isPast) {
+      const successor = await findPublicEventSuccessor({ id: event.id, meeting_link: event.meeting_link, location: event.location, event }, now);
+      if (successor) return res.json({ meeting: await successorResponse(successor, shareId || meetingId) });
     }
-
-    const durationMinutes = Math.max(0, Math.round(
-      (new Date(event.end_time).getTime() - new Date(event.start_time).getTime()) / 60000
-    ));
-    const occurrence = resolveCurrentOccurrence(event.start_time, event.end_time, event.recurrence_rule);
-
-    res.json({
-      meeting: {
-        id: event.id,
-        kind: 'event',
-        title: event.title,
-        description: event.description,
-        location: event.location,
-        start_time: occurrence.start,
-        end_time: occurrence.end,
-        duration_minutes: durationMinutes,
-        meeting_link: event.meeting_link,
-        source_label: describeEventSource(event.source_type, sourceDisplayName),
-      },
-    });
-  } catch {
+    res.json({ meeting: await publicEventResponse(event, shareId || meetingId, isRecurring && !isPast, isPast ? 'none' : undefined) });
+  } catch (error) {
+    console.error('Failed to resolve public meeting:', safeErrorMessage(error));
     res.status(500).json({ error: 'An unexpected error occurred' });
   }
 });

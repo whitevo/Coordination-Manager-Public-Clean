@@ -13,6 +13,7 @@ import {
 } from '../services/google-calendar-api.js'
 import { fetchPublicCalendarUrl, resolveSafePublicCalendarUrl } from '../services/public-calendar-fetch.js'
 import IcalExpander from 'ical-expander'
+import { fetchDiscordCalendarEvents } from '../services/discord-calendar-source.js'
 
 const router: ReturnType<typeof Router> = Router()
 
@@ -214,7 +215,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { data, error } = await supabaseAdmin
       .from('calendar_sources')
-      .select('id, user_id, source_type, google_email, public_url, display_name, color, is_active, last_synced, sync_error, created_at, updated_at')
+      .select('id, user_id, source_type, google_email, public_url, discord_guild_id, discord_event_durations, display_name, color, is_active, last_synced, sync_error, created_at, updated_at')
       .eq('user_id', req.userId)
       .order('created_at', { ascending: true })
 
@@ -516,7 +517,7 @@ router.delete('/:id', async (req: AuthenticatedRequest, res: Response) => {
       .delete()
       .eq('user_id', req.userId)
       .eq('source_id', id)
-      .in('source_type', ['google_oauth', 'google_public_url'])
+      .in('source_type', ['google_oauth', 'google_public_url', 'discord_events'])
 
     if (cleanupError) {
       console.error('Error cleaning up events for deleted calendar source:', cleanupError)
@@ -880,7 +881,7 @@ router.post('/busy', async (req: AuthenticatedRequest, res: Response) => {
     // Fetch the requested sources (include public_url for ICS feeds)
     const { data: sources, error: srcError } = await supabaseAdmin
       .from('calendar_sources')
-      .select('id, source_type, public_url, google_email, google_access_token, google_refresh_token, token_expires_at, color, display_name')
+      .select('id, source_type, public_url, google_email, google_access_token, google_refresh_token, token_expires_at, color, display_name, discord_guild_id, discord_event_durations, is_active')
       .eq('user_id', req.userId)
       .in('id', sourceIds)
 
@@ -894,8 +895,9 @@ router.post('/busy', async (req: AuthenticatedRequest, res: Response) => {
     const publicUrlSources = (sources || []).filter(
       s => s.source_type === 'google_public_url' && s.public_url
     )
+    const discordSources = (sources || []).filter(s => s.source_type === 'discord_events' && s.is_active)
 
-    if (oauthSources.length === 0 && publicUrlSources.length === 0) {
+    if (oauthSources.length === 0 && publicUrlSources.length === 0 && discordSources.length === 0) {
       return res.json({ busyBlocks: [] })
     }
 
@@ -1081,6 +1083,18 @@ router.post('/busy', async (req: AuthenticatedRequest, res: Response) => {
       } catch (err) {
         console.error(`Failed to parse ICS for source ${source.id}:`, safeErrorMessage(err))
         // Continue with other sources
+      }
+    }
+
+    for (const source of discordSources) {
+      try {
+        const events = await fetchDiscordCalendarEvents(req.userId!, source, timeMin, timeMax)
+        for (const event of events) allBusyBlocks.push({
+          start: event.start, end: event.end, sourceId: source.id, color: source.color || '#6B7280',
+          summary: includeSummaries ? event.title : undefined,
+        })
+      } catch (error) {
+        sourceErrors.push({ sourceId: source.id, displayName: source.display_name, error: safeErrorMessage(error) })
       }
     }
 

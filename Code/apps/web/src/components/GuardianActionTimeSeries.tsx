@@ -10,7 +10,7 @@ import {
   Legend,
 } from 'recharts'
 import { apiClient } from '../lib/api-client'
-import { getPrimaryTimezone, formatDateInTimezone, formatTimeInTimezone } from '../lib/timezone-data'
+import { formatLabel, type GuardianChartMode as Mode } from '../lib/guardian-chart-format'
 import { Loader2, Trash2, MicOff, Ban } from 'lucide-react'
 
 interface ActionBucket {
@@ -20,8 +20,6 @@ interface ActionBucket {
   ban: number
   failed: number
 }
-
-type Mode = 'hourly' | 'multi-hour' | 'daily'
 
 interface ActionTimeSeriesData {
   mode: Mode
@@ -34,17 +32,6 @@ interface Props {
   filterSince?: string
   filterUntil?: string
   resolveDateBounds?: () => { since: string; until: string }
-}
-
-function formatLabel(time: string, mode: Mode): string {
-  const tz = getPrimaryTimezone()
-  if (mode === 'daily') {
-    const d = new Date(time + 'T00:00:00')
-    return formatDateInTimezone(d, tz).replace(/,? \d{4}$/, '')
-  }
-  const d = new Date(time)
-  if (mode === 'hourly') return formatTimeInTimezone(d, tz)
-  return formatDateInTimezone(d, tz).replace(/,? \d{4}$/, '') + ' ' + formatTimeInTimezone(d, tz)
 }
 
 /**

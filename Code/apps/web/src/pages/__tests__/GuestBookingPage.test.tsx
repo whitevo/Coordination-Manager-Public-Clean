@@ -7,23 +7,29 @@ import { apiClient } from '../../lib/api-client'
 import { contrastRatio } from '../../lib/contrast'
 import { hslToHex, PRESET_THEMES } from '../../lib/theme-types'
 import { findTimezone, formatTimezoneShort } from '../../lib/timezone-data'
+import * as timezoneData from '../../lib/timezone-data'
+
+const auth = vi.hoisted(() => ({
+  user: null as { displayName: string; accountType: string } | null,
+  isAuthenticated: false,
+  isTraveler: false,
+  isLoading: false,
+}))
 
 vi.mock('../../lib/api-client', () => ({
   apiClient: { get: vi.fn(), post: vi.fn() },
 }))
 
 vi.mock('../../contexts/AuthContext', () => ({
-  useAuth: () => ({
-    user: null,
-    isAuthenticated: false,
-    isLoading: false,
-  }),
+  useAuth: () => auth,
 }))
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-10-05T09:00:00Z'))
   localStorage.clear()
+  Object.assign(auth, { user: null, isAuthenticated: false, isTraveler: false, isLoading: false })
+  vi.spyOn(timezoneData, 'detectLocalTimezone').mockReturnValue('UTC')
   vi.mocked(apiClient.get).mockImplementation(async (url) => ({
     data: url.startsWith('/api/calendars/')
       ? {
@@ -157,15 +163,154 @@ function expectTopCloseTo(element: HTMLElement | null, expectedTop: string) {
   expect(parseFloat(element?.style.top ?? '')).toBeCloseTo(parseFloat(expectedTop), 3)
 }
 
+describe('Any Week invites', () => {
+  function mockWeeklyCalendar(availability: Array<{ username: string; time_slots: string[] }> = [], skippedDays: string[] = []) {
+    vi.mocked(apiClient.get).mockImplementation(async (url) => ({
+      data: url.startsWith('/api/calendars/')
+        ? {
+            title: 'Weekly coordination',
+            config: {
+              hideDateNumbers: true,
+              customStartDate: '2026-09-24',
+              customEndDate: '2026-09-27',
+              skippedDays,
+              startHour: 9,
+              endHour: 11,
+              timeInterval: 60,
+            },
+          }
+        : url.startsWith('/api/availability/') ? availability : [],
+    }))
+  }
+
+  it('allows every weekday outside the stored range and hides dates', async () => {
+    mockWeeklyCalendar()
+    const { container } = renderInvite()
+    await enterCalendar()
+    for (let day = 5; day <= 11; day++) {
+      expect(container.querySelector(`[data-cell-id="2026-10-${String(day).padStart(2, '0')}_09:00"]`))
+        .toHaveAttribute('data-selectable', 'true')
+    }
+    expect(screen.getByText('General weekly availability - not tied to a specific week')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Previous week' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next week' })).not.toBeInTheDocument()
+    expect(container.querySelector('[data-cell-id="2026-10-05_09:00"]')).toHaveAttribute(
+      'aria-label', expect.stringMatching(/^Mon.*09:00 GMT/),
+    )
+  })
+
+  it('projects existing weekly slots and submits new slots in the canonical week', async () => {
+    const availability = [
+      { username: 'Test participant', time_slots: ['2026-09-21_09:00'] },
+      { username: 'Another participant', time_slots: ['2026-09-22_09:00'] },
+    ]
+    mockWeeklyCalendar(availability)
+    vi.mocked(apiClient.post).mockResolvedValue({ data: {} })
+    const { container, unmount } = renderInvite()
+    await screen.findByText('2 responses so far')
+    await enterCalendar()
+    const monday = container.querySelector('[data-cell-id="2026-10-05_09:00"]')
+    const tuesday = container.querySelector('[data-cell-id="2026-10-06_09:00"]')
+    const wednesday = container.querySelector('[data-cell-id="2026-10-07_09:00"]')
+    expect(monday).toHaveClass('bg-purple-400')
+    expect(tuesday).toHaveClass('bg-green-200')
+    if (!wednesday) throw new Error('Expected the Wednesday slot')
+    fireEvent.pointerDown(wednesday, { pointerType: 'mouse' })
+    fireEvent.pointerUp(wednesday)
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Availability' }))
+    expect(apiClient.post).toHaveBeenCalledWith('/api/availability', {
+      calendar_hash: 'ogN_sUntUb',
+      username: 'Test participant',
+      time_slots: ['2026-09-21_09:00', '2026-09-23_09:00'],
+      any_week: true,
+    })
+    await screen.findByText("You're in!")
+    unmount()
+
+    mockWeeklyCalendar([{ username: 'Test participant', time_slots: ['2026-09-21_09:00', '2026-09-23_09:00'] }])
+    const reloaded = renderInvite()
+    await screen.findByText('1 response so far')
+    await enterCalendar()
+    expect(reloaded.container.querySelector('[data-cell-id="2026-10-07_09:00"]')).toHaveClass('bg-purple-400')
+  })
+
+  it('keeps skipped weekdays disabled even when dragging across them', async () => {
+    mockWeeklyCalendar([], ['2026-10-06'])
+    vi.spyOn(window.screen, 'width', 'get').mockReturnValue(1920)
+    vi.spyOn(window.screen, 'height', 'get').mockReturnValue(1080)
+    const { container } = renderInvite()
+    await enterCalendar()
+    const monday = container.querySelector('[data-cell-id="2026-10-05_09:00"]')
+    const tuesday = container.querySelector('[data-cell-id="2026-10-06_09:00"]')
+    const wednesday = container.querySelector('[data-cell-id="2026-10-07_09:00"]')
+    if (!monday || !tuesday || !wednesday) throw new Error('Expected weekday slots')
+    expect(tuesday).toHaveAttribute('data-selectable', 'false')
+    fireEvent.pointerDown(monday, { pointerType: 'mouse' })
+    fireEvent.pointerEnter(wednesday, { pointerType: 'mouse' })
+    fireEvent.pointerUp(wednesday)
+    expect(screen.getByText('2 slots selected')).toBeVisible()
+    expect(tuesday).not.toHaveClass('bg-purple-300')
+  })
+
+  it('shows all enabled weekdays through the mobile pager without dates', async () => {
+    mockWeeklyCalendar()
+    vi.spyOn(window.screen, 'width', 'get').mockReturnValue(390)
+    vi.spyOn(window.screen, 'height', 'get').mockReturnValue(844)
+    vi.stubGlobal('ontouchstart', null)
+    vi.stubGlobal('innerWidth', 390)
+    vi.stubGlobal('innerHeight', 844)
+    const { container } = renderInvite()
+    await enterCalendar()
+    expect(screen.getByText('Mon - Wed')).toBeVisible()
+    expect(container.querySelector('[data-cell-id="2026-10-05_09:00"]')).toHaveAttribute('data-selectable', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'Next days' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Next days' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Next days' }))
+    expect(screen.getByText('Thu - Sat')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Next days' }))
+    expect(screen.getByText('Fri - Sun')).toBeVisible()
+    expect(container.querySelector('[data-cell-id="2026-10-11_09:00"]')).toHaveAttribute('data-selectable', 'true')
+  })
+
+  it('still enforces the range and displays dates for dated invites', async () => {
+    vi.spyOn(window.screen, 'width', 'get').mockReturnValue(1920)
+    vi.spyOn(window.screen, 'height', 'get').mockReturnValue(1080)
+    vi.mocked(apiClient.get).mockImplementation(async (url) => ({
+      data: url.startsWith('/api/calendars/')
+        ? {
+            title: 'Dated coordination',
+            config: {
+              customStartDate: '2026-10-08',
+              customEndDate: '2026-10-11',
+              startHour: 9,
+              endHour: 11,
+              timeInterval: 60,
+            },
+          }
+        : [],
+    }))
+    const { container } = renderInvite()
+    await enterCalendar()
+    expect(container.querySelector('[data-cell-id="2026-10-05_09:00"]')).toHaveAttribute('data-selectable', 'false')
+    expect(container.querySelector('[data-cell-id="2026-10-08_09:00"]')).toHaveAttribute('data-selectable', 'true')
+    expect(screen.getByText('Oct 5 – Oct 11, 2026')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Previous week' })).toBeVisible()
+  })
+})
+
 describe('invite timezone', () => {
-  it('starts every visit in UTC without changing the full calendar preference', async () => {
+  it('starts every visit in the browser timezone without changing the full calendar preference', async () => {
+    vi.mocked(timezoneData.detectLocalTimezone).mockReturnValue('Europe/Tallinn')
     const preference = JSON.stringify({ primary: 'Asia/Tokyo', additional: [] })
     localStorage.setItem('coordination-timezones', preference)
     const firstVisit = renderInvite()
-    await enterCalendar()
-    expect(screen.getByLabelText('Time column: UTC')).toHaveTextContent('UTC')
+    fireEvent.change(await screen.findByPlaceholderText('Enter your name...'), {
+      target: { value: 'Test participant' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Pick your times' }))
+    expect(screen.getByRole('button', { name: `Timezone: ${timezoneLabel('Europe/Tallinn')}` })).toBeVisible()
     expect(screen.queryByText(/All dates and times are shown/)).not.toBeInTheDocument()
-    changeTimezone('UTC', 'New York')
+    changeTimezone('Europe/Tallinn', 'New York')
     expect(
       screen.getByRole('button', { name: `Timezone: ${timezoneLabel('America/New_York')}` })
     ).toBeInTheDocument()
@@ -173,8 +318,102 @@ describe('invite timezone', () => {
     firstVisit.unmount()
 
     renderInvite()
+    fireEvent.change(await screen.findByPlaceholderText('Enter your name...'), {
+      target: { value: 'Test participant' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Pick your times' }))
+    expect(screen.getByRole('button', { name: `Timezone: ${timezoneLabel('Europe/Tallinn')}` })).toBeVisible()
+  })
+
+  it.each([
+    { accountType: 'traveler', isTraveler: true, expected: 'Europe/Tallinn' },
+    { accountType: 'google', isTraveler: false, expected: 'UTC' },
+  ])('uses the expected initial timezone for $accountType accounts', async ({ accountType, isTraveler, expected }) => {
+    vi.mocked(timezoneData.detectLocalTimezone).mockReturnValue('Europe/Tallinn')
+    Object.assign(auth, {
+      user: { displayName: 'Participant', accountType },
+      isAuthenticated: true,
+      isTraveler,
+    })
+    const preference = JSON.stringify({ primary: 'Asia/Tokyo', additional: [] })
+    localStorage.setItem('coordination-timezones', preference)
+    renderInvite()
+    expect(await screen.findByRole('button', { name: `Timezone: ${timezoneLabel(expected)}` })).toBeVisible()
+    expect(localStorage.getItem('coordination-timezones')).toBe(preference)
+  })
+
+  it('does not replace a manual timezone choice when authentication finishes late', async () => {
+    auth.isLoading = true
+    vi.mocked(timezoneData.detectLocalTimezone).mockReturnValue('Europe/Tallinn')
+    const { rerender } = renderInvite()
     await enterCalendar()
-    expect(screen.getByRole('button', { name: 'Timezone: UTC' })).toBeInTheDocument()
+    changeTimezone('UTC', 'New York')
+    Object.assign(auth, { isLoading: false, isAuthenticated: true, isTraveler: true })
+    rerender(
+      <MemoryRouter initialEntries={['/join/ogN_sUntUb']}>
+        <Routes>
+          <Route path="/join/:hash" element={<GuestBookingPage />} />
+        </Routes>
+      </MemoryRouter>
+    )
+    expect(screen.getByRole('button', { name: `Timezone: ${timezoneLabel('America/New_York')}` })).toBeVisible()
+  })
+
+  it('detects the traveler timezone after authentication finishes', async () => {
+    auth.isLoading = true
+    vi.mocked(timezoneData.detectLocalTimezone).mockReturnValue('Europe/Tallinn')
+    const { rerender } = renderInvite()
+    await enterCalendar()
+    Object.assign(auth, { isLoading: false, isAuthenticated: true, isTraveler: true })
+    rerender(
+      <MemoryRouter initialEntries={['/join/ogN_sUntUb']}>
+        <Routes>
+          <Route path="/join/:hash" element={<GuestBookingPage />} />
+        </Routes>
+      </MemoryRouter>
+    )
+    expect(screen.getByRole('button', { name: `Timezone: ${timezoneLabel('Europe/Tallinn')}` })).toBeVisible()
+  })
+
+  it('submits the same UTC slots when the browser timezone is detected', async () => {
+    vi.mocked(timezoneData.detectLocalTimezone).mockReturnValue('America/New_York')
+    vi.mocked(apiClient.post).mockResolvedValue({ data: {} })
+    const { container } = renderInvite()
+    fireEvent.change(await screen.findByPlaceholderText('Enter your name...'), {
+      target: { value: 'Test participant' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Pick your times' }))
+    const cell = container.querySelector('[data-cell-id="2026-10-05_09:00"]')
+    if (!cell) throw new Error('Expected the Monday UTC availability cell')
+    expect(cell).toHaveAttribute('aria-label', expect.stringMatching(/05:00 GMT-4/))
+    fireEvent.pointerDown(cell, { pointerType: 'mouse' })
+    fireEvent.pointerUp(cell)
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Availability' }))
+    expect(apiClient.post).toHaveBeenCalledWith('/api/availability', {
+      calendar_hash: 'ogN_sUntUb',
+      username: 'Test participant',
+      time_slots: ['2026-10-05_09:00'],
+      any_week: false,
+    })
+  })
+
+  it.each(['timeout', 'click'])('highlights the timezone until %s', async (dismissal) => {
+    renderInvite()
+    const name = await screen.findByPlaceholderText('Enter your name...')
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    fireEvent.change(name, { target: { value: 'Test participant' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Pick your times' }))
+    const trigger = screen.getByRole('button', { name: 'Timezone: UTC' })
+    const highlight = trigger.parentElement
+    expect(highlight).toHaveClass('ring-info', 'animate-pulse', 'motion-reduce:animate-none')
+    act(() => vi.advanceTimersByTime(14_999))
+    expect(highlight).toHaveClass('animate-pulse')
+    if (dismissal === 'click') {
+      fireEvent.click(trigger)
+    } else {
+      act(() => vi.advanceTimersByTime(1))
+    }
+    expect(highlight).not.toHaveClass('animate-pulse', 'ring-info')
   })
 
   it('updates local labels while preserving selected and submitted UTC slots', async () => {
@@ -199,6 +438,7 @@ describe('invite timezone', () => {
       calendar_hash: 'ogN_sUntUb',
       username: 'Test participant',
       time_slots: ['2026-10-05_09:00'],
+      any_week: false,
     })
     expect(await screen.findByText("You're in!")).toBeInTheDocument()
   })
@@ -300,6 +540,7 @@ describe('invite timezone', () => {
     expect(screen.getByRole('button', { name: 'Timezone: UTC' })).toBeInTheDocument()
     openPrimaryTimezoneSearch('UTC')
     const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    vi.mocked(timezoneData.detectLocalTimezone).mockReturnValue(browserTimezone)
     fireEvent.click(screen.getByText('Apply browser timezone'))
     expect(
       screen.getByRole('button', { name: `Timezone: ${timezoneLabel(browserTimezone)}` })

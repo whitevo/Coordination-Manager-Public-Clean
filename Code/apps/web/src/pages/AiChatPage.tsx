@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, type MouseEvent } from 'react'
 import { useAuth } from '../contexts/AuthContext'
+import { useAiAssistant } from '../contexts/AiAssistantContext'
 import { apiClient } from '../lib/api-client'
 import { Bot, Send, Trash2, AlertTriangle, Loader2, Sparkles, User, MessageSquare, CheckCircle, Info, Eye, Paperclip, X as XIcon } from 'lucide-react'
 import type { AiModelId } from '../lib/theme-types'
@@ -9,6 +10,9 @@ import LearnerHelpIcon from '../components/LearnerHelpIcon'
 import { Button, Disclosure, IconButton } from '../components/ui'
 import { AiUserMessage } from '@/components/ai-user-message'
 import { AI_MESSAGE_MAX_LENGTH, getAiMessageError } from '@/lib/ai-message'
+import { calendarCreationProposal, extractCalendarHandoff, isCoordinationCalendarCreationRequest } from '@/lib/ai-calendar-handoff'
+import { renderAiMessageLinks } from '@/components/ai-message-links'
+import { Link } from 'react-router-dom'
 
 interface ChatMessage {
   role: 'user' | 'assistant' | 'system'
@@ -16,6 +20,7 @@ interface ChatMessage {
   timestamp: Date
   /** Index of the user prompt this assistant message responds to */
   userPromptIndex?: number
+  calendarPrompt?: string
 }
 
 interface SentimentState {
@@ -35,8 +40,11 @@ interface AiStatus {
 
 export default function AiChatPage() {
   const { user } = useAuth()
+  const { replay, setReplay } = useAiAssistant()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
+  const [replayReady, setReplayReady] = useState(false)
+  const [replayStart, setReplayStart] = useState<number | null>(null)
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
   const [status, setStatus] = useState<AiStatus | null>(null)
@@ -47,6 +55,14 @@ export default function AiChatPage() {
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const [pendingImage, setPendingImage] = useState<{ base64: string; mimeType: string } | null>(null)
+
+  useEffect(() => {
+    if (!replay || replay.surface !== 'chat' || replay.path !== '/ai-chat' || input || sending || pendingImage) return
+    setInput(replay.prompt)
+    setReplayStart(messages.length)
+    setReplayReady(true)
+    setReplay(null)
+  }, [replay, input, sending, pendingImage, messages.length, setReplay])
 
   // Oversight — determines system-prompt transparency + sentiment tools
   const isOversight = user?.themePreferences?.aiSettings?.sentimentToolEnabled === true
@@ -105,6 +121,8 @@ export default function AiChatPage() {
     }
 
     setError('')
+    const historyMessages = replayReady ? [] : replayStart === null ? messages : messages.slice(replayStart)
+    setReplayReady(false)
     // Show a user message with image indicator if one is pending
     const imageLabel = pendingImage ? ' [image attached]' : ''
     const userMessage: ChatMessage = {
@@ -125,8 +143,16 @@ export default function AiChatPage() {
     }
 
     try {
+      if (!capturedImage && isCoordinationCalendarCreationRequest(input)) {
+        setMessages(prev => [...prev, {
+          role: 'assistant', content: calendarCreationProposal(input).message,
+          timestamp: new Date(), calendarPrompt: input,
+        }])
+        return
+      }
+
       // Send conversation history (last 50 messages) for context, excluding system bubbles
-      const history = messages.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }))
+      const history = historyMessages.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }))
 
       // Read user's AI model preference from themePreferences
       const preferredModel: AiModelId = user?.themePreferences?.aiSettings?.preferredModel || 'openai'
@@ -150,10 +176,12 @@ export default function AiChatPage() {
           timestamp: new Date(),
         })
       }
+      const handoff = extractCalendarHandoff(data.message)
       newMessages.push({
         role: 'assistant',
-        content: data.message,
+        content: handoff.message,
         timestamp: new Date(),
+        calendarPrompt: handoff.handoff ? input : undefined,
       })
       setMessages(prev => [...prev, ...newMessages])
 
@@ -223,7 +251,7 @@ export default function AiChatPage() {
     const items = Array.from(e.clipboardData.items).filter(i => i.kind === 'file' && i.type.startsWith('image/'))
     if (items.length === 0) return
     const file = items[0].getAsFile()
-    if (file && status?.supportsVision) {
+    if (file && status?.supportsVision && !replayReady) {
       e.preventDefault()
       await handleImageFile(file)
     }
@@ -231,6 +259,8 @@ export default function AiChatPage() {
 
   const clearChat = () => {
     setMessages([])
+    setReplayStart(null)
+    setReplayReady(false)
     setError('')
     setSentimentStates({})
     setExpandedSentimentIdx(null)
@@ -272,6 +302,8 @@ export default function AiChatPage() {
         sentiment_valence: state.valence,
         sentiment_trust: state.trust,
         feedback_text: state.feedbackText || null,
+        source_path: '/ai-chat',
+        source_surface: 'chat',
       })
       updateSentiment(msgIndex, { submitted: true, submitting: false })
     } catch (err) {
@@ -281,7 +313,17 @@ export default function AiChatPage() {
   }
 
   // Format message text with basic markdown-like rendering
-  const formatMessage = (text: string) => {
+  const prepareCalendar = (event: MouseEvent<HTMLAnchorElement>, prompt: string, approved = false) => {
+    if (input || pendingImage || sending) {
+      event.preventDefault()
+      setError('Send or clear your current draft before opening the Calendar Assistant.')
+      return
+    }
+    setReplay({ path: '/calendar', surface: 'panel', prompt, kind: approved ? 'approved-calendar-handoff' : 'calendar-handoff' })
+    window.dispatchEvent(new Event('prepareAiReplay'))
+  }
+
+  const formatMessage = (text: string, calendarPrompt?: string) => {
     // Split by code blocks first
     const parts = text.split(/(```[\s\S]*?```)/g)
     return parts.map((part, i) => {
@@ -313,7 +355,7 @@ export default function AiChatPage() {
               if (bp.startsWith('**') && bp.endsWith('**')) {
                 return <strong key={`${j}-${k}`}>{bp.slice(2, -2)}</strong>
               }
-              return <span key={`${j}-${k}`}>{bp}</span>
+              return <span key={`${j}-${k}`}>{renderAiMessageLinks(bp, `${i}-${j}-${k}`, calendarPrompt ? event => prepareCalendar(event, calendarPrompt) : undefined)}</span>
             })
           })}
         </span>
@@ -347,7 +389,12 @@ export default function AiChatPage() {
               {(() => {
                 const preferredId = user?.themePreferences?.aiSettings?.preferredModel || 'openai'
                 const modelOption = AI_MODEL_OPTIONS.find(m => m.id === preferredId)
-                return modelOption ? ` · ${modelOption.provider} · ${modelOption.label}` : ''
+                if (!modelOption) return ''
+                if (preferredId === 'openai') {
+                  const provider = status?.provider && status.provider !== 'openai' ? status.provider : modelOption.provider
+                  return status?.model ? ` · ${provider} · ${status.model}` : ` · ${provider}`
+                }
+                return ` · ${modelOption.provider} · ${modelOption.label}`
               })()}
             </p>
           </div>
@@ -448,7 +495,7 @@ export default function AiChatPage() {
                     : 'bg-muted text-foreground rounded-bl-md'
                 }`}
               >
-                {msg.role === 'assistant' ? formatMessage(msg.content) : <AiUserMessage content={msg.content} />}
+                {msg.role === 'assistant' ? formatMessage(msg.content, msg.calendarPrompt) : <AiUserMessage content={msg.content} />}
               </div>
               {msg.role === 'user' && (
                 <div className="shrink-0 w-8 h-8 rounded-full bg-primary flex items-center justify-center text-primary-foreground overflow-hidden">
@@ -461,6 +508,17 @@ export default function AiChatPage() {
                 </div>
               )}
             </div>
+
+            {msg.role === 'assistant' && msg.calendarPrompt && (
+              <div className="ml-11 flex items-center gap-2">
+                <Link to="/calendar" className="text-sm text-primary underline underline-offset-2" onClick={(event) => {
+                  if (msg.calendarPrompt) prepareCalendar(event, msg.calendarPrompt, true)
+                }}>Approve and prepare calendar</Link>
+                <Button emphasis="ghost" size="micro" onClick={() => setMessages(prev => prev.map((entry, index) => (
+                  index === i ? { ...entry, calendarPrompt: undefined } : entry
+                )))}>Cancel</Button>
+              </div>
+            )}
 
             {/* Sentiment Analysis Tool — oversight/admin only */}
             {msg.role === 'assistant' && sentimentToolEnabled && (
@@ -521,7 +579,7 @@ export default function AiChatPage() {
                                 <Info className="h-3 w-3 shrink-0 mt-0.5" />
                                 <span>
                                   By submitting, your name, the prompt you sent, the AI answer, 
-                                  sentiment values, and feedback text will be stored and visible to platform admins.
+                                  sentiment values, feedback text, and the AI Chat page will be stored and visible to platform admins.
                                 </span>
                               </div>
 
@@ -584,6 +642,17 @@ export default function AiChatPage() {
           className="absolute top-0 right-0 z-10"
         />
 
+        {replay?.surface === 'chat' && (input || pendingImage) && (
+          <div className="mb-2 text-sm text-warning" role="status">
+            Your draft is unchanged. Send or clear it and remove any image to load the replay prompt.
+            <Button emphasis="ghost" size="compact" onClick={() => setReplay(null)}>Cancel replay</Button>
+          </div>
+        )}
+        {replayReady && (
+          <p className="mb-2 text-sm text-info" role="status">
+            Replay ready. Review the prompt and send when ready; earlier chat history will not be sent.
+          </p>
+        )}
         {/* Pending image preview (vision-capable models only) */}
         {pendingImage && (
           <div className="mb-2 flex items-center gap-2">
@@ -631,7 +700,7 @@ export default function AiChatPage() {
               icon={<Paperclip />}
               emphasis="outline"
               size="standard"
-              disabled={sending || !status.available}
+              disabled={sending || !status.available || replayReady}
               onClick={() => imageInputRef.current?.click()}
             />
           )}
@@ -649,6 +718,7 @@ export default function AiChatPage() {
             aria-invalid={input.length > AI_MESSAGE_MAX_LENGTH || undefined}
             className="min-w-0 flex-1 max-h-[200px] overflow-y-auto resize-none rounded-xl border border-border bg-background px-4 py-3 text-sm placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-ring disabled:opacity-50 disabled:cursor-not-allowed"
           />
+          <span className={replayReady ? 'rounded-xl ring-2 ring-feature-ai motion-safe:animate-pulse motion-reduce:animate-none' : ''}>
           <IconButton
             type="submit"
             label="Send message"
@@ -659,6 +729,7 @@ export default function AiChatPage() {
             disabled={!input.trim() || !status?.available || remaining === 0}
             loading={sending}
           />
+          </span>
         </div>
         <p id="ai-chat-message-length" className={input.length > AI_MESSAGE_MAX_LENGTH ? 'text-xs text-danger mt-2' : 'text-xs text-muted-foreground mt-2'}>
           {input.length} / {AI_MESSAGE_MAX_LENGTH} characters

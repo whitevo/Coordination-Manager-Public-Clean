@@ -1,14 +1,15 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { Link } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
-import { apiClient } from '../lib/api-client'
+import { apiClient, dedupedGet } from '../lib/api-client'
+import LearnerHelpIcon from '@/components/LearnerHelpIcon'
 import { AdminMfaPrompt } from '../components/AdminMfaPrompt'
 import { isAdminMfaRequiredError } from '../lib/admin-mfa'
 import { Button, Disclosure, SegmentedControl, ToggleButton } from '../components/ui'
 import { getPrimaryTimezone, formatDateInTimezone, formatTimeInTimezone } from '../lib/timezone-data'
 import {
-  AreaChart,
-  Area,
+  LineChart,
+  Line,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -87,28 +88,25 @@ interface TimeseriesPoint {
   account_deletions: number
 }
 
-interface TimeseriesApiPoint extends Partial<Omit<TimeseriesPoint, 'date'>> {
-  date: string
-}
-
 type DateRange = '1d' | '7d' | '30d' | 'all'
 
 // Maps the period filter to how many days of timeseries data to request/display.
 // Backend clamps the "days" query param between 7 and 90, so 'all' uses the max allowed.
 const RANGE_TO_DAYS: Record<DateRange, number> = { '1d': 1, '7d': 7, '30d': 30, all: 90 }
 
-// ─── Access gate ──────────────────────────────────────────────────────
+const METRIC_HELP: Record<keyof HealthSignals, string> = {
+  users: 'User accounts currently retained, counted by account creation time. This is not active users or logins. Localhost exclusion applies to signup source.',
+  accountDeletions: 'Recorded account deletion events, counted by deletion time. Localhost exclusion applies to the deleted account signup source.',
+  calendars: 'Calendars currently retained, counted by creation time. Calendar visits and edits are not counted.',
+  meetings: 'Meeting records currently retained, counted by creation time. Despite the Participations label, this is not a count of attendees or unique participants.',
+  availability: 'Availability response records currently retained, counted by creation time. Individual time slots and later edits are not separate responses.',
+  announcements: 'Successfully executed immediate or scheduled announcements, counted once per send/schedule at execution time (sent_at). Partial success counts once; pending, cancelled, and fully failed sends do not count. Recipients and channels are not counted separately.',
+  feedback: 'Feedback records currently retained, counted by submission time. This is not a count of votes or AI chat messages.',
+}
 
-function AccessDenied() {
-  return (
-    <div className="flex items-center justify-center min-h-[60vh]">
-      <div className="text-center space-y-3">
-        <Shield className="w-12 h-12 mx-auto text-muted-foreground" />
-        <h2 className="text-xl font-semibold">Access Denied</h2>
-        <p className="text-muted-foreground text-sm">Admin role with block power required.</p>
-      </div>
-    </div>
-  )
+function oversightErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return 'Failed to load oversight data'
 }
 
 // ─── Expandable section ───────────────────────────────────────────────
@@ -174,17 +172,23 @@ function MiniBarChart({ data, label }: { data: { date: string; count: number }[]
 
 // ─── Stat card ────────────────────────────────────────────────────────
 
-function StatCard({ icon, label, total, sub }: {
+function StatCard({ icon, label, total, sub, help }: {
   icon: React.ReactNode
   label: string
   total: number
   sub: { label: string; value: number }[]
+  help: string
 }) {
   return (
     <div className="border border-border rounded-lg bg-card p-4 space-y-2">
       <div className="flex items-center gap-2 text-sm font-medium">
         {icon}
         {label}
+        <LearnerHelpIcon
+          size={4}
+          usePortal
+          description={`${help} The main number uses the selected period; total is all retained history. Card windows are rolling 24 hours, 7 days, or 30 days.`}
+        />
       </div>
       <p className="text-2xl font-bold">{total.toLocaleString()}</p>
       <div className="flex flex-wrap gap-3">
@@ -210,7 +214,19 @@ const SERIES_CONFIG = [
   { key: 'account_deletions', label: 'Account Deletions', color: '#ef4444' },
 ] as const
 
-function InteractionTimeseries({ data }: { data: TimeseriesPoint[] }) {
+// Fixed 2px screen offsets (one per series, centered on the true value) so equal-valued
+// lines render side by side instead of hiding each other. Data and tooltips are unchanged.
+const SERIES_OFFSET_CLASSES = [
+  '-translate-y-[6px]',
+  '-translate-y-[4px]',
+  '-translate-y-[2px]',
+  'translate-y-0',
+  'translate-y-[2px]',
+  'translate-y-[4px]',
+  'translate-y-[6px]',
+] as const
+
+export function InteractionTimeseries({ data }: { data: TimeseriesPoint[] }) {
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set())
 
   const toggleSeries = (key: string) => {
@@ -222,17 +238,16 @@ function InteractionTimeseries({ data }: { data: TimeseriesPoint[] }) {
     })
   }
 
-  // Compute total interactions per day for the combined line
-  const enrichedData = useMemo(() =>
-    data.map(d => ({
-      ...d,
-      total: d.calendars + d.meetings + d.availability + d.users + d.announcements + d.feedback + d.account_deletions,
-    })),
-    [data],
-  )
-
   return (
     <div className="space-y-3">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        Daily activity (UTC). Hover for exact counts.
+        <LearnerHelpIcon
+          size={4}
+          usePortal
+          description="Each colored line shows one metric's daily count using the same definition as its card. Lines are drawn a few pixels apart so categories with the same count appear side by side instead of hiding each other; tooltips show the exact counts. These are recorded activities, not page views or unique active users. Hide/show categories using the legend. All shows up to 90 UTC days in the chart, while card totals cover all retained history. Daily UTC buckets differ from the cards' rolling windows."
+        />
+      </div>
       {/* Toggle buttons */}
       <div className="flex flex-wrap gap-1.5">
         {SERIES_CONFIG.map(s => (
@@ -255,17 +270,9 @@ function InteractionTimeseries({ data }: { data: TimeseriesPoint[] }) {
       </div>
 
       {/* Chart */}
-      <div className="h-64 w-full">
+      <div data-testid="interaction-chart-frame" className="h-[clamp(18rem,45vh,45rem)] w-full">
         <ResponsiveContainer width="100%" height="100%">
-          <AreaChart data={enrichedData} margin={{ top: 4, right: 8, left: -12, bottom: 0 }}>
-            <defs>
-              {SERIES_CONFIG.map(s => (
-                <linearGradient key={s.key} id={`grad-${s.key}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor={s.color} stopOpacity={0.3} />
-                  <stop offset="95%" stopColor={s.color} stopOpacity={0} />
-                </linearGradient>
-              ))}
-            </defs>
+          <LineChart data={data} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
             <XAxis
               dataKey="date"
@@ -287,22 +294,23 @@ function InteractionTimeseries({ data }: { data: TimeseriesPoint[] }) {
               }}
               labelFormatter={(label) => String(label)}
             />
-            {SERIES_CONFIG.map(s =>
+            {SERIES_CONFIG.map((s, index) =>
               !hiddenSeries.has(s.key) ? (
-                <Area
+                <Line
                   key={s.key}
                   type="monotone"
                   dataKey={s.key}
                   name={s.label}
+                  className={SERIES_OFFSET_CLASSES[index]}
                   stroke={s.color}
-                  fill={`url(#grad-${s.key})`}
-                  strokeWidth={1.5}
+                  isAnimationActive={false}
+                  strokeWidth={2}
                   dot={false}
                   activeDot={{ r: 3 }}
                 />
               ) : null,
             )}
-          </AreaChart>
+          </LineChart>
         </ResponsiveContainer>
       </div>
     </div>
@@ -363,23 +371,17 @@ function SourceBadge({ source }: { source: string | null }) {
 // ─── Main page ────────────────────────────────────────────────────────
 
 export default function PlatformOversightPage() {
-  const navigate = useNavigate()
   const { user, session } = useAuth()
-  const isAdmin = user?.roles?.includes('admin')
-
-  // Access gate
-  useEffect(() => {
-    if (!isAdmin) { navigate('/settings?tab=profile'); return }
-    try {
-      const stored = localStorage.getItem('adminPowers')
-      if (!stored || !JSON.parse(stored).blockPower) navigate('/settings?tab=profile')
-    } catch { navigate('/settings?tab=profile') }
-  }, [isAdmin, navigate])
+  const isAdmin = user?.roles?.includes('admin') ?? false
 
   // ─── State ────────────────────────────────────────────────────────
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [adminMfaRequired, setAdminMfaRequired] = useState(false)
+  const [adminError, setAdminError] = useState<string | null>(null)
+  const [adminDataReady, setAdminDataReady] = useState(false)
+  const publicRequest = useRef(0)
+  const adminRequest = useRef(0)
 
   // Account log
   const [accounts, setAccounts] = useState<AccountRecord[]>([])
@@ -404,83 +406,103 @@ export default function PlatformOversightPage() {
   // Date range filter (default: 1 week)
   const [dateRange, setDateRange] = useState<DateRange>('7d')
 
-  // ─── Fetch all data ───────────────────────────────────────────────
-  const fetchAll = useCallback(async () => {
-    if (!session?.access_token) return
+  // ─── Fetch public aggregates ──────────────────────────────────────
+  const fetchPublic = useCallback(async () => {
+    const request = ++publicRequest.current
     setLoading(true)
     setError(null)
     try {
-      const [accountRes, captchaRes, healthRes] = await Promise.all([
-        apiClient.get('/api/admin/oversight/account-log', {
+      const requestedDays = RANGE_TO_DAYS[dateRange]
+      const [healthResult, tsResult] = await Promise.allSettled([
+        dedupedGet<HealthSignals>('/api/oversight/health-signals', {
           params: { excludeLocalhost: excludeLocalhostData ? 'true' : 'false' },
         }),
-        apiClient.get('/api/admin/oversight/captcha'),
-        apiClient.get('/api/admin/oversight/health-signals', {
-          params: { excludeLocalhost: excludeLocalhostData ? 'true' : 'false' },
+        dedupedGet<{ series: TimeseriesPoint[] }>('/api/oversight/interaction-timeseries', {
+          params: {
+            days: Math.max(7, requestedDays),
+            excludeLocalhost: excludeLocalhostData ? 'true' : 'false',
+          },
         }),
       ])
-      setAdminMfaRequired(false)
-      setAccounts(accountRes.data.accounts || [])
-      setDailyCounts(accountRes.data.dailyCounts || {})
-      setCaptcha(captchaRes.data)
-      setHealth(healthRes.data)
+      if (request !== publicRequest.current) return
+      const errors: string[] = []
+      if (healthResult.status === 'fulfilled') setHealth(healthResult.value.data)
+      else errors.push(`Metrics: ${oversightErrorMessage(healthResult.reason)}`)
+      if (tsResult.status === 'fulfilled') {
+        if (Array.isArray(tsResult.value.data.series)) {
+          setTimeseries(tsResult.value.data.series.slice(-requestedDays))
+        } else {
+          errors.push('Invalid oversight timeseries response')
+        }
+      } else {
+        errors.push(`Chart: ${oversightErrorMessage(tsResult.reason)}`)
+      }
+      setError(errors.length > 0 ? errors.join('; ') : null)
     } catch (err: unknown) {
+      if (request === publicRequest.current) setError(oversightErrorMessage(err))
+    } finally {
+      if (request === publicRequest.current) setLoading(false)
+    }
+  }, [excludeLocalhostData, dateRange])
+
+  const fetchAdmin = useCallback(async () => {
+    const request = ++adminRequest.current
+    if (!isAdmin || !session?.access_token) {
+      setAdminDataReady(false)
+      setAccounts([])
+      setDailyCounts({})
+      setAdminMfaRequired(false)
+      setAdminError(null)
+      return
+    }
+    setAdminError(null)
+    try {
+      const [accountRes, captchaRes] = await Promise.all([
+        dedupedGet<{ accounts: AccountRecord[]; dailyCounts: DailyCounts }>('/api/admin/oversight/account-log', {
+          params: { excludeLocalhost: excludeLocalhostData ? 'true' : 'false' },
+        }),
+        dedupedGet<CaptchaStatus>('/api/admin/oversight/captcha'),
+      ])
+      if (request !== adminRequest.current) return
+      setAccounts(accountRes.data.accounts)
+      setDailyCounts(accountRes.data.dailyCounts)
+      setCaptcha(captchaRes.data)
+      setAdminDataReady(true)
+      setAdminMfaRequired(false)
+    } catch (err: unknown) {
+      if (request !== adminRequest.current) return
       if (isAdminMfaRequiredError(err)) {
         setAdminMfaRequired(true)
-        setError(null)
         return
       }
-      const msg = (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data?.error
-        || (err as { message?: string })?.message || 'Failed to load oversight data'
-      setError(msg)
-    } finally {
-      setLoading(false)
+      setAdminError(oversightErrorMessage(err))
     }
+  }, [excludeLocalhostData, isAdmin, session?.access_token])
 
-    // Fetch timeseries separately -- gracefully degrades if endpoint not yet deployed
-    try {
-      const requestedDays = RANGE_TO_DAYS[dateRange]
-      const tsRes = await apiClient.get('/api/admin/oversight/interaction-timeseries', {
-        params: {
-          days: Math.max(7, requestedDays),
-          excludeLocalhost: excludeLocalhostData ? 'true' : 'false',
-        },
-      })
-      const rawSeries: TimeseriesApiPoint[] = Array.isArray(tsRes.data?.series) ? tsRes.data.series : []
-      const mapped = rawSeries.map((point) => ({
-        date: point.date,
-        calendars: point.calendars ?? 0,
-        meetings: point.meetings ?? 0,
-        availability: point.availability ?? 0,
-        users: point.users ?? 0,
-        announcements: point.announcements ?? 0,
-        feedback: point.feedback ?? 0,
-        account_deletions: point.account_deletions ?? 0,
-      }))
-      // Backend enforces a minimum of 7 days, so trim to the requested window client-side
-      setTimeseries(requestedDays < mapped.length ? mapped.slice(-requestedDays) : mapped)
-    } catch {
-      // Endpoint may not exist on production yet -- silently skip
-    }
-  }, [excludeLocalhostData, dateRange, session?.access_token])
-
-  useEffect(() => { fetchAll() }, [fetchAll])
-
-  if (adminMfaRequired) {
-    return <AdminMfaPrompt onVerified={() => { setAdminMfaRequired(false); fetchAll() }} onCancel={() => navigate('/settings?tab=profile')} />
-  }
+  useEffect(() => {
+    const requests = publicRequest
+    void fetchPublic()
+    return () => { requests.current++ }
+  }, [fetchPublic])
+  useEffect(() => {
+    const requests = adminRequest
+    void fetchAdmin()
+    return () => { requests.current++ }
+  }, [fetchAdmin])
 
   // ─── Captcha toggle ───────────────────────────────────────────────
   const setCaptchaMode = async (mode: 'on' | 'off' | 'auto') => {
     setCaptchaLoading(true)
+    setAdminError(null)
     try {
       const res = await apiClient.post('/api/admin/oversight/captcha', { mode })
       setCaptcha(res.data)
-    } catch { /* ignore */ }
+    } catch (err: unknown) {
+      if (isAdminMfaRequiredError(err)) setAdminMfaRequired(true)
+      else setAdminError(oversightErrorMessage(err))
+    }
     finally { setCaptchaLoading(false) }
   }
-
-  if (!isAdmin) return <AccessDenied />
 
   // ─── Date range helper ────────────────────────────────────────────
   const getValueForRange = (bucket: { total: number; last24h: number; last7d: number; last30d: number }) => {
@@ -525,20 +547,20 @@ export default function PlatformOversightPage() {
   }, {})
 
   return (
-    <div className="container mx-auto px-4 py-6 max-w-5xl space-y-5">
+    <div className="w-full px-4 sm:px-6 lg:px-8 py-6 space-y-5">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <Eye className="w-6 h-6 text-feature-ai" />
           <div>
             <h1 className="text-xl font-bold">Platform Oversight</h1>
-            <p className="text-xs text-muted-foreground">Admin dashboards, logs, and health signals</p>
+            <p className="text-xs text-muted-foreground">Public platform activity and health signals</p>
           </div>
         </div>
         <Button
           emphasis="outline"
           size="compact"
-          onClick={fetchAll}
+          onClick={() => { void fetchPublic(); void fetchAdmin() }}
           disabled={loading}
           icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
         >
@@ -547,7 +569,7 @@ export default function PlatformOversightPage() {
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 px-4 py-3 rounded-lg bg-destructive/10 text-destructive text-sm">
+        <div role="alert" className="flex items-center gap-2 px-4 py-3 rounded-lg bg-danger-subtle text-danger text-sm">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           {error}
         </div>
@@ -560,7 +582,7 @@ export default function PlatformOversightPage() {
       ) : (
         <>
           {/* ═══ Date Range Filter ════════════════════════════════════ */}
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-muted-foreground font-medium">Period:</span>
             <SegmentedControl<DateRange>
               label="Period"
@@ -588,10 +610,11 @@ export default function PlatformOversightPage() {
 
           {/* ═══ 1. Health / Liveliness Signals ═══════════════════════ */}
           {health && (
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7 gap-3">
               <StatCard
                 icon={<Users className="w-4 h-4 text-muted-foreground" />}
                 label="Users"
+                help={METRIC_HELP.users}
                 total={getValueForRange(health.users)}
                 sub={[
                   { label: dateRangeLabel[dateRange], value: getValueForRange(health.users) },
@@ -601,6 +624,7 @@ export default function PlatformOversightPage() {
               <StatCard
                 icon={<AlertTriangle className="w-4 h-4 text-danger" />}
                 label="Account Deletions"
+                help={METRIC_HELP.accountDeletions}
                 total={getValueForRange(health.accountDeletions)}
                 sub={[
                   { label: dateRangeLabel[dateRange], value: getValueForRange(health.accountDeletions) },
@@ -610,6 +634,7 @@ export default function PlatformOversightPage() {
               <StatCard
                 icon={<Calendar className="w-4 h-4 text-muted-foreground" />}
                 label="Calendars Created"
+                help={METRIC_HELP.calendars}
                 total={getValueForRange(health.calendars)}
                 sub={[
                   { label: dateRangeLabel[dateRange], value: getValueForRange(health.calendars) },
@@ -619,6 +644,7 @@ export default function PlatformOversightPage() {
               <StatCard
                 icon={<UserPlus className="w-4 h-4 text-muted-foreground" />}
                 label="Participations"
+                help={METRIC_HELP.meetings}
                 total={getValueForRange(health.meetings)}
                 sub={[
                   { label: dateRangeLabel[dateRange], value: getValueForRange(health.meetings) },
@@ -628,6 +654,7 @@ export default function PlatformOversightPage() {
               <StatCard
                 icon={<Clock className="w-4 h-4 text-muted-foreground" />}
                 label="Availability Responses"
+                help={METRIC_HELP.availability}
                 total={getValueForRange(health.availability)}
                 sub={[
                   { label: dateRangeLabel[dateRange], value: getValueForRange(health.availability) },
@@ -637,6 +664,7 @@ export default function PlatformOversightPage() {
               <StatCard
                 icon={<Megaphone className="w-4 h-4 text-muted-foreground" />}
                 label="Announcements"
+                help={METRIC_HELP.announcements}
                 total={getValueForRange(health.announcements)}
                 sub={[
                   { label: dateRangeLabel[dateRange], value: getValueForRange(health.announcements) },
@@ -646,6 +674,7 @@ export default function PlatformOversightPage() {
               <StatCard
                 icon={<MessageSquare className="w-4 h-4 text-warning" />}
                 label="Feedback"
+                help={METRIC_HELP.feedback}
                 total={getValueForRange(health.feedback)}
                 sub={[
                   { label: dateRangeLabel[dateRange], value: getValueForRange(health.feedback) },
@@ -667,6 +696,19 @@ export default function PlatformOversightPage() {
           )}
 
           {/* ═══ 2. Account Creation Log ══════════════════════════════ */}
+          {isAdmin && adminError && (
+            <div role="alert" className="rounded-lg bg-danger-subtle text-danger p-4 text-sm">
+              Admin sections: {adminError}
+            </div>
+          )}
+          {isAdmin && adminMfaRequired && (
+            <AdminMfaPrompt
+              onVerified={fetchAdmin}
+              onCancel={() => { setAdminMfaRequired(false); setAdminDataReady(false) }}
+            />
+          )}
+          {isAdmin && adminDataReady && !adminMfaRequired && (
+          <>
           <ExpandableSection
             title="Account Creation Log"
             icon={<TrendingUp className="w-4 h-4 text-primary" />}
@@ -912,6 +954,8 @@ export default function PlatformOversightPage() {
               </p>
             </div>
           </ExpandableSection>
+          </>
+          )}
         </>
       )}
     </div>

@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { addWeeks, startOfWeek } from 'date-fns'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import {
   installDefaultApiMocks,
@@ -47,6 +47,42 @@ describe('TimeManagement zoom quick buttons', () => {
   function storedPreferences(): Record<string, unknown> {
     return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') as Record<string, unknown>
   }
+
+  it('marks today in the headers and column, then moves the marker across midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    vi.setSystemTime(new Date(2026, 2, 9, 23, 59, 45))
+    try {
+      renderPage()
+      await screen.findByTestId('calendar-week-grid')
+      const headers = (index: number) => document.querySelectorAll<HTMLElement>(`[data-calendar-day-header="${index}"]`)
+      const monday = screen.getByTestId('calendar-day-column-0')
+      const tuesday = screen.getByTestId('calendar-day-column-1')
+
+      expect(headers(0).length).toBeGreaterThan(0)
+      headers(0).forEach((header) => {
+        expect(header).toHaveAttribute('aria-current', 'date')
+        expect(header).not.toHaveTextContent('Today')
+        expect(header).toHaveClass('bg-info-subtle')
+      })
+      expect(monday).toHaveClass('bg-info-subtle')
+      expect(tuesday).not.toHaveClass('bg-info-subtle')
+
+      await act(async () => vi.advanceTimersByTime(30_000))
+
+      headers(0).forEach((header) => expect(header).not.toHaveAttribute('aria-current'))
+      headers(1).forEach((header) => expect(header).toHaveAttribute('aria-current', 'date'))
+      expect(monday).not.toHaveClass('bg-info-subtle')
+      expect(tuesday).toHaveClass('bg-info-subtle')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Next week' }))
+      expect(document.querySelector('[data-calendar-day-header][aria-current="date"]')).not.toBeInTheDocument()
+      expect(screen.getByTestId('calendar-day-column-1')).not.toHaveClass('bg-info-subtle')
+      fireEvent.click(screen.getByRole('button', { name: 'Jump to today' }))
+      expect(screen.getByTestId('calendar-day-column-1')).toHaveClass('bg-info-subtle', 'ring-primary')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('steps the day axis out to 2 and 4 weeks and pages by the visible span', async () => {
     renderPage()
@@ -101,6 +137,27 @@ describe('TimeManagement zoom quick buttons', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Zoom out time axis to 1h slots' }))
     await waitFor(() => expect(storedPreferences().slotMinutes).toBe(60))
     expect(screen.getByRole('button', { name: 'Time axis is fully zoomed out' })).toBeDisabled()
+  })
+
+  it('uses directional icons that match each zoom axis', async () => {
+    renderPage()
+    await screen.findByTestId('time-zoom-quick-buttons')
+    await screen.findByTestId('day-zoom-quick-buttons')
+
+    const iconFor = (buttonName: string) => {
+      const icon = screen.getByRole('button', { name: buttonName }).querySelector('[data-axis-zoom-icon]')
+      expect(icon).toBeInTheDocument()
+      return icon
+    }
+
+    expect(iconFor('Show 2 weeks')).toHaveAttribute('data-axis-zoom-icon', 'horizontal-expand')
+    expect(iconFor('Show 2 weeks')).toHaveClass('flex-row')
+    expect(iconFor('Show 5 days')).toHaveAttribute('data-axis-zoom-icon', 'horizontal-compress')
+    expect(iconFor('Show 5 days')).toHaveClass('flex-row')
+    expect(iconFor('Zoom out time axis to 1h slots')).toHaveAttribute('data-axis-zoom-icon', 'vertical-compress')
+    expect(iconFor('Zoom out time axis to 1h slots')).toHaveClass('flex-col')
+    expect(iconFor('Zoom in time axis to 15m slots')).toHaveAttribute('data-axis-zoom-icon', 'vertical-expand')
+    expect(iconFor('Zoom in time axis to 15m slots')).toHaveClass('flex-col')
   })
 
   it('hides each quick button pair when its preference is off', async () => {

@@ -193,13 +193,14 @@ describe('Account Merge Service', () => {
         .rejects.toThrow('One or both accounts not found')
     })
 
-    it('transfers calendars, templates, feedback, and connections', async () => {
+    it.each([true, false])('transfers account data with keepSettingsFromSource=%s', async (keepSettingsFromSource) => {
       const sourceUser = {
         id: SOURCE_ID,
         email: 'source@test.com',
         wallet_address: null,
         display_name: 'Source User',
         account_type: 'google',
+        ai_feedback_page_size: 10,
       }
       const targetUser = {
         id: TARGET_ID,
@@ -207,6 +208,7 @@ describe('Account Merge Service', () => {
         wallet_address: null,
         display_name: 'Target User',
         account_type: 'google',
+        ai_feedback_page_size: 25,
       }
 
       // Fetch both profiles (.single() calls)
@@ -236,7 +238,12 @@ describe('Account Merge Service', () => {
       // updateUserById for redirect metadata
       mockUpdateUserById.mockResolvedValue({ data: null, error: null })
 
-      await expect(mergeAccounts(SOURCE_ID, TARGET_ID, false)).resolves.not.toThrow()
+      await expect(mergeAccounts(SOURCE_ID, TARGET_ID, keepSettingsFromSource)).resolves.not.toThrow()
+      if (keepSettingsFromSource) {
+        expect(mockUpdate).toHaveBeenCalledWith(expect.objectContaining({ ai_feedback_page_size: 10 }))
+      } else {
+        expect(mockUpdate).not.toHaveBeenCalledWith(expect.objectContaining({ ai_feedback_page_size: 10 }))
+      }
     })
   })
 })

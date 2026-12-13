@@ -77,6 +77,42 @@ describe('buildMailboxAssistantState', () => {
     expect(state.visibleMessageCount).toBe(60)
     expect(state.visibleMessages).toHaveLength(25)
   })
+
+  // Regression case from AI feedback 3c7ca4ef-0d9a-4c5d-8900-dea2e025c1b2: the assistant
+  // answered a thread-grouping question generically because it never saw the user's
+  // Thread View day windows.
+  it('passes the Thread View settings through and defaults them to null when withheld', () => {
+    const threadViewSettings = {
+      sameNameAndEmail: true,
+      sameNameAndEmailDays: 21,
+      sameNameWithoutReply: false,
+      sameNameWithoutReplyDays: 7,
+      sameNameWithinSevenDays: false,
+      sameNameWithinDays: 7,
+      sameEmailWithoutReply: false,
+      sameEmailWithoutReplyDays: 7,
+      sameEmailWithinSevenDays: false,
+      sameEmailWithinDays: 7,
+    }
+    const withSettings = buildMailboxAssistantState({
+      openEmail: null,
+      visibleMessages: [],
+      tags: [],
+      draft: null,
+      savedRules: [],
+      threadViewSettings,
+    })
+    expect(withSettings.threadViewSettings).toEqual(threadViewSettings)
+
+    const withheld = buildMailboxAssistantState({
+      openEmail: null,
+      visibleMessages: [],
+      tags: [],
+      draft: null,
+      savedRules: [],
+    })
+    expect(withheld.threadViewSettings).toBeNull()
+  })
 })
 
 // Regression case from AI feedback 2e56124c-5cb5-42c8-bf7d-1ee54b731e82, where the

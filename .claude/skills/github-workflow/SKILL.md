@@ -30,7 +30,7 @@ Publishing a public snapshot or adding a private-only file pattern is a differen
    - `node_modules/`, `pnpm-debug.log*`, `dist/`, `build/`, `*.tsbuildinfo`
    - `.env`, `.env.local`, `.env.*.local`
    - `.vscode/mcp.json` (contains API tokens)
-   - `.claude/settings.local.json` is intentionally not ignored (personal permission settings; each developer decides)
+   - `.claude/settings.local.json` (personal Claude settings; ignore it to prevent accidental commits)
    - `.DS_Store`, `Thumbs.db`, `*.tmp`, `.cache`
 
 6. **CI** lives in `.github/workflows/` (`ci.yml`, `codeql.yml`; also `dependency-review.yml`, `gitleaks.yml`, `security-drift-weekly.yml`).

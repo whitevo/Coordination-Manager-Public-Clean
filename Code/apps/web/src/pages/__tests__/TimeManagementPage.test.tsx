@@ -1,8 +1,8 @@
 import '@testing-library/jest-dom/vitest'
 import type { ReactNode } from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import TimeManagementPage from '../TimeManagementPage'
 import {
   buildDiffuseTimeBackgroundFill,
@@ -168,10 +168,19 @@ function setWindowInnerWidth(width: number): void {
   })
 }
 
+function CurrentLocation() {
+  const location = useLocation()
+  return <div data-testid="current-location">{location.pathname}{location.search}</div>
+}
+
 describe('TimeManagementPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     localStorage.clear()
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn(),
+    })
     Object.defineProperty(HTMLElement.prototype, 'scrollTo', {
       configurable: true,
       value: vi.fn(),
@@ -205,6 +214,38 @@ describe('TimeManagementPage', () => {
         params: { windowStart: expect.any(String), windowEnd: expect.any(String) },
       })
     })
+  })
+
+  it('opens calendar settings from Calendar Sources even without connected calendars', async () => {
+    render(
+      <MemoryRouter initialEntries={['/time-management']}>
+        <TimeManagementPage />
+        <CurrentLocation />
+      </MemoryRouter>
+    )
+    await screen.findByRole('heading', { name: 'Time Management' })
+    fireEvent.click(screen.getByRole('button', { name: 'Calendar Sources', expanded: false }))
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    expect(screen.getByTestId('current-location')).toHaveTextContent('/settings?tab=calendar')
+  })
+
+  it('lists an enabled Discord server and syncs it as a connected source', async () => {
+    const fallback = mockDedupedGet.getMockImplementation()
+    mockDedupedGet.mockImplementation(async (url: string, ...args: unknown[]) => {
+      if (url === '/api/calendar-sources') return { data: { sources: [
+        { id: 'discord-source', source_type: 'discord_events', display_name: 'Swarm', is_active: true, color: '#123456' },
+        { id: 'discord-disabled', source_type: 'discord_events', display_name: 'Disabled server', is_active: false, color: '#123456' },
+      ] } }
+      return fallback?.(url, ...args)
+    })
+    render(<MemoryRouter><TimeManagementPage /></MemoryRouter>)
+    await screen.findByRole('heading', { name: 'Time Management' })
+    fireEvent.click(screen.getByRole('button', { name: 'Calendar Sources', expanded: false }))
+    expect(await screen.findByText('Swarm')).toBeInTheDocument()
+    expect(screen.queryByText('Disabled server')).not.toBeInTheDocument()
+    await waitFor(() => expect(mockApiPost).toHaveBeenCalledWith('/api/user-events/sync-imports', expect.objectContaining({
+      source_configs: expect.arrayContaining([expect.objectContaining({ source_type: 'discord_events', source_id: 'discord-source' })]),
+    })))
   })
 
   it('starts with the left panel closed even when cached open, then restores saved width when opened', async () => {
@@ -2180,6 +2221,71 @@ describe('TimeManagementPage', () => {
       expect(screen.getByTitle('Hide left panel')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Month Overview', expanded: false })).toBeInTheDocument()
     })
+  })
+
+  it('lets the Month Overview choose a month and navigate between months', async () => {
+    render(
+      <MemoryRouter>
+        <TimeManagementPage />
+      </MemoryRouter>
+    )
+
+    await screen.findByRole('heading', { name: 'Time Management' })
+    fireEvent.click(screen.getByTitle('Show left panel'))
+    await waitFor(() => {
+      expect(screen.getByTitle('Hide left panel')).toBeInTheDocument()
+    })
+
+    const monthOverview = screen.getByRole('button', { name: 'Month Overview' })
+    if (monthOverview.getAttribute('aria-expanded') === 'false') {
+      fireEvent.click(monthOverview)
+    }
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Month Overview', expanded: true })).toBeInTheDocument()
+    })
+
+    const monthTitle = screen.getByRole('button', { name: /^Choose month,/ })
+    const initialYear = monthTitle.getAttribute('aria-label')?.match(/\d{4}$/)?.[0]
+    expect(initialYear).toBeTruthy()
+
+    fireEvent.click(monthTitle)
+    const monthPicker = within(screen.getByRole('group', { name: 'Select month' }))
+    const months = [
+      'January',
+      'February',
+      'March',
+      'April',
+      'May',
+      'June',
+      'July',
+      'August',
+      'September',
+      'October',
+      'November',
+      'December',
+    ]
+    expect(monthPicker.getAllByRole('button')).toHaveLength(12)
+    for (const month of months) {
+      expect(monthPicker.getByRole('button', { name: month })).toBeInTheDocument()
+    }
+
+    const selectedMonth = new Date().getMonth() === 0 ? 'February' : 'January'
+    fireEvent.click(monthPicker.getByRole('button', { name: selectedMonth }))
+    expect(screen.getByRole('button', { name: `Choose month, ${selectedMonth} ${initialYear}` }))
+      .toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Previous month' }))
+    expect(screen.getByRole('button', { name: /^Choose month,/ }))
+      .not.toHaveAccessibleName(`Choose month, ${selectedMonth} ${initialYear}`)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next month' }))
+    expect(screen.getByRole('button', { name: `Choose month, ${selectedMonth} ${initialYear}` }))
+      .toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Today' }))
+    const todayLabel = new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric' }).format(new Date())
+    expect(screen.getByRole('button', { name: `Choose month, ${todayLabel}` })).toBeInTheDocument()
   })
 
   it('closes the side panel when Escape is pressed with no active selection', async () => {

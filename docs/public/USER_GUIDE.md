@@ -4,6 +4,28 @@
 
 ---
 
+## Mobile Reconnection and Recovery
+
+When you reopen a browser tab, the app rechecks your session without forcing a
+page reload. On a fresh start, account-dependent pages wait for session
+restoration instead of loading while your login state is still unknown.
+
+- Temporary session failures retry up to three times within five seconds.
+- If restoration still fails, **Try again** retries without a full page reload.
+  **Reload** stays on the same URL.
+- Background connection failures keep an already loaded page available with a
+  retry notice. An actual logout or account switch still clears the old account
+  view.
+- Eligible temporary render failures retry over five seconds. Programming
+  errors stop immediately with recovery controls, rather than entering a loop.
+- Missing application files use a separate, bounded startup recovery flow.
+  After the app has mounted, save or copy unsaved work before manually reloading.
+
+If your browser itself reports that the tab crashed, rather than showing the
+app's recovery screen, app-level retries cannot run while the tab is stopped.
+
+---
+
 ## Public Discovery and Agent Navigation
 
 The homepage, social previews, public page descriptions, and agent guide use the
@@ -45,6 +67,73 @@ canonicals, structured data, linked bundle files, fallback indexing policy,
 discovery resources, and social preview dimensions.
 
 ---
+
+## Platform Oversight
+
+[Platform Oversight](https://coordinationmanager.com/admin/oversight) is a public,
+read-only dashboard. No login is required to view aggregate activity. Account
+Creation Log and Captcha Mode Control are visible only to admins, and accessing
+their data or controls requires a current multi-factor authenticated session.
+
+- **Users:** retained accounts by creation time, not active users or logins.
+- **Account Deletions:** recorded deletion events by deletion time.
+- **Calendars Created:** retained calendars by creation time, not visits or edits.
+- **Participations:** retained meeting records by creation time, not attendee counts.
+- **Availability Responses:** retained response records by creation time, not
+  individual slots or subsequent edits.
+- **Announcements:** one per successfully executed immediate or scheduled send,
+  dated by execution time (`sent_at`). Partial success counts once. Pending,
+  cancelled, and fully failed sends do not count; recipients and channels do not
+  increase the count. Older records without retained successful execution data
+  are not reconstructed from announcement creation records.
+- **Feedback:** retained feedback submissions, not votes or AI chat messages.
+
+The main card number uses the selected rolling 24-hour, 7-day, or 30-day period;
+**total** covers all retained history. The chart uses UTC calendar-day buckets,
+so its windows differ from the cards' rolling periods. **All** displays up to
+90 days in the chart, while card totals cover all retained history.
+
+The dashboard uses the full window width, and the chart grows with the window
+height. Each category is a smooth colored line at its own count. Lines are drawn
+a few pixels apart (up to 6px from the true value) so categories with the same
+count appear side by side instead of hiding each other.
+Hover for each category's exact count; legend buttons hide or show categories.
+These metrics are recorded activities, not page views or unique active users.
+**Excluding Localhost** filters account creations and deletion events by signup
+source; it does not filter the other activity categories.
+
+Question-mark tips explain each metric and the chart. They follow the existing
+User Guide setting for signed-in users and are visible to signed-out visitors.
+
+## AI feedback management
+
+The AI Feedback tab groups entries by status. Use the Order by controls to
+change the AI-specific order and choose 5, 10, 25, or 50 entries per page.
+Both preferences are saved to your account.
+On both the AI Feedback tab and the standalone AI Feedback page, visible merged
+entries sit immediately below their main entry and share a thick connecting
+pipe, with a merge icon in the gutter instead of extra text rows. The icon's
+tooltip and accessible label describe the group. Grouping takes priority over
+status order within the current page only;
+filters, page size, and pagination stay unchanged. If the main entry is outside
+the current page or filter, the icon's tooltip and accessible label explain this.
+Admins can select Merged, then click the merge button on an open or
+in-development main entry. Use Cancel merge to keep the original status.
+The main entry can be on another page or visible after changing the filter.
+Merging a main entry moves all its linked entries to the selected main entry.
+Previously closed linked entries keep their status until the new main is closed.
+When the main entry is resolved, dismissed, or affirmed, its linked entries
+receive the same status. Reopening the main entry leaves their status unchanged
+until it is closed again; changing a linked entry's status individually unlinks
+it. Deleting the main entry unlinks its entries and reopens any still marked
+Merged. Oversight users can view feedback but cannot manage its status.
+
+New AI feedback records the page and chat surface where the answer was produced.
+Replay scenario opens that page and prepares the saved prompt without sending it.
+Review and send it yourself; earlier chat history and attachments are not replayed.
+Existing entries without a recorded page cannot be replayed. Mailbox reply
+suggestions also cannot be replayed in chat because their original message is
+not stored with the feedback.
 
 ## Events Calendar network filters
 
@@ -101,9 +190,10 @@ calendar providers.
   meeting is titled **MeTTa Coders** but its calendar is **SingularityNET**,
   select **Meeting title** for a `MeTTa Coders` mapping. Admins can edit a
   mapping and preview matching published events before saving.
-- If filters cannot load, the error identifies the failed request and offers
-  **Retry network filters**. A failed refresh preserves the last usable
-  filters and selected view.
+- If filters cannot load, the error identifies the failed request and HTTP
+  status. An invalid catalog response also names the missing or malformed
+  array field. **Retry network filters** reloads the catalog; a failed refresh
+  preserves the last usable filters and selected view.
 - Signed-in users can create networks and manage their own networks.
   Matching mappings/rules and network deletion remain admin-only.
 - Deleting a network also deletes all networks joined into it (including
@@ -250,15 +340,37 @@ and **Any Week**. Changes from earlier weeks or beyond next week are not shown.
 These columns are informational: saved availability and meeting times do not
 change. **Dates** mode continues to show changes only within the displayed days.
 
+### Switching between Dates and Any Week
+
+Only people with edit access can switch a calendar's type, either in **Edit
+Calendar** or by approving an AI assistant proposal. Everyone's saved
+availability is converted in the same save:
+
+- **Dates -> Any Week**: a time marked in any week becomes available on that
+  weekday and time every week, so no participant's availability disappears.
+- **Any Week -> Dates**: weekly times are repeated on every matching weekday in
+  the chosen date range. Nothing outside the range is kept.
+
+If someone saves availability while the type is being switched, their save is
+rejected and their page reloads with the new type so they can mark their times
+again; nothing is saved in the wrong format.
+
 ### Joining through an invite link
 
-Invite links (`/join/:hash`) open a simplified availability calendar. Times start
-in **UTC** on every visit, regardless of your browser timezone or the timezone
-saved in the full Coordination Manager. Use the same compact timezone selector
-as the full calendar: click **UTC** to open settings, then choose the primary timezone to search
-for a city or apply your browser timezone. **Add Timezone** adds comparison time
+Invite links (`/join/:hash`) open a simplified availability calendar. For travelers
+and visitors without an account, times start in the browser's local timezone,
+falling back to UTC if it cannot be detected. Other signed-in users start in UTC,
+as before. The timezone button is highlighted for 15 seconds after the grid opens
+or until clicked. With reduced motion, the highlight stays still instead of pulsing.
+Use the same compact timezone selector as the full calendar: click the timezone
+to open settings, then choose the primary timezone to search for a city or apply
+your browser timezone. **Add Timezone** adds comparison time
 columns, and **Remove timezone** removes them. Button labels and colors match the
 full calendar.
+
+For **Any Week** invites, the grid represents recurring weekday availability,
+not a dated week. All enabled weekdays can be selected regardless of the stored
+date range; the mobile pager shows weekday names instead of dates.
 
 Changing timezone updates the displayed times without clearing selected slots or
 changing the availability being saved. Each time-column header shows its city,
@@ -266,7 +378,8 @@ timezone abbreviation, and live clock, and the time labels use the first visible
 day's offset.
 Weeks containing a daylight-saving change show an extra warning-colored time
 column immediately before the affected day, matching the full calendar. Hovering
-a slot shows its local date and time; availability cells remain free of text.
+a slot shows its local time and weekday (and its date for dated calendars);
+availability cells remain free of text.
 The red current-time line appears only when today's date and current UTC time
 are in the displayed, selectable days and rendered time range. It updates while
 the page is open without changing your selections.
@@ -278,19 +391,27 @@ only for the current visit and does not change your account's timezone preferenc
 
 - **Side Panel Scrolling** -- The coordination calendar's Tools cards and the Chat panel stay vertically centered when they fit. In shorter windows, content starts below the header and scrolls independently, keeping the first feature and final action reachable without hiding them behind the close button.
 
+- **Recurring public meeting links** -- Reuse the **Meeting Page** URL from Events Calendar for a recurring series. Generated Time Items retain individual IDs, but their public link uses the shared recurrence identity. Previously shared occurrence URLs also resolve to the ongoing event, otherwise the next valid scheduled event, using updated public details and single-occurrence replacements when available. Cancelled dates are skipped; ended or completed series do not invent further events. Private occurrences are never exposed through a public link.
+  - Once an event ends, its shared page can also show an upcoming public event from the same imported calendar series, or a possible match with the same location or meeting link. A shared location alone does not guarantee that events are related, so check the details before joining. If no match is found, the page shows the last available event and a notice.
+  - An open Meeting Page refreshes every 30 seconds and at the displayed occurrence's end. If no upcoming match exists, it checks again every five minutes. It also refreshes when the window regains focus. A failed refresh keeps the last available information and reports the error.
+  - For active **When marked as completed** series, public pages can show the next scheduled date even when Time Management is closed. This is a read-only projection using the latest public item's details, not a new saved Time Item; elapsed, ungenerated windows are skipped. Time Management remains responsible for creating individual occurrences.
+
 - **Plan Your Time** -- Organize personal schedules and recurring time blocks before coordinating with others.
   - The Time Management header hides its title when space is scarce and restores it when room is available. Week navigation and the date/timezone controls stay separate rather than overlapping.
+  - Today's local date has a labeled, tinted header and day column in Time Management. The highlight updates while the page is open and appears only when today is in the displayed date range.
   - On phones, tapping outside a Time Management context menu or inline confirmation only dismisses it. Tap again to select time, open an item, or activate the control underneath.
   - On phones, swipe inside the Time Management Tools panel to scroll its options. The header and close button stay visible while the options scroll independently of the calendar.
   - On phones, the Time Item full-view editor starts with formatting, location, and time-adjustment tools hidden. Tap **Reveal more tools** next to **Guiding** to show them with a half-second fade, slide, and scale animation and a two-second subtle highlight matching your theme. Reduced motion uses only a brief static highlight. There is no hide button; closing and reopening full view hides them again without clearing any location you entered. Swipe through the editor body to read all your notes; **Close** or **Cancel** stays beside the heading.
+  - In full view, **Labels** sits next to **Add Location** and expands the label choices below. **Adjust Time** and **Recurrence** share a row when time adjustment is available; opening either closes the other without clearing its settings. On phones, Recurrence remains available before revealing the other tools.
   - On phones, the Quick Objects **+N** button expands the remaining shortcuts inline; **Tools** opens template management separately. Choosing a Quick Object without a time range reveals the calendar and shows a ready cue. Tap a start time or hold and drag a range, then release to open the populated editor. You can start over an existing Time Item, including its edges, to place a separate overlapping item at the touched grid time without editing or moving the existing item. Swipe immediately to scroll instead.
   - Choose **Create new time item** from a Time Management grid context menu to open a fresh editor at the clicked slot, with a duration of one active grid interval. On desktop, right-click empty space, an existing item, or a selected range. On phones, hold an existing item still for half a second to open its menu; a quick tap keeps the usual item-selection behavior, and an immediate swipe scrolls. The new item can overlap existing items, including read-only connected-calendar items. Unsaved edits ask you to save and continue or keep editing; the new item is only created when you save it.
-  - On the Time Management touch grid, tap empty space to open a new Time Item. Swipe immediately to scroll without selecting. Hold still for half a second to activate range selection, then drag up or down; keeping your finger near the grid's top or bottom edge scrolls while extending the range. Release to open the editor. You can also adjust the range in the editor without dragging.
+  - On the Time Management grid, drag across days to select one continuous time range. A neighboring day is included after crossing more than 40% of its width. Right-click the selection and choose **Select Overlapping Items** (or **Add to Multi-select** when items are already selected) to select items that overlap any part of the range.
+  - On the Time Management touch grid, tap empty space to open a new Time Item. Swipe immediately to scroll without selecting. Hold still for half a second to activate range selection, then drag across times or days; keeping your finger near the grid's top or bottom edge scrolls while extending the range. Release to open the editor, where you can adjust the range without dragging or choose **Select Overlapping Items**.
   - On phones, choose **Move Item** (or **Cut Selected** for multiple items), then tap the destination on the grid to move there immediately, including over another item. Swiping still scrolls without moving anything. While a move is pending, holding no longer starts range selection. Recurring single items still ask which occurrences to change.
   - After saving a Time Item, selecting empty grid time starts a fresh blank item without needing Discard first. Only an unsaved new draft carries its content when you readjust its time. Unsaved edits to an existing item and failed saves remain protected.
   - Time Management marks daylight-saving clock changes for every displayed timezone with a warning-colored time column immediately before the affected day. Its header shows the old and new GMT offsets, and changed time labels are highlighted. Normal time axes use the first day of the displayed week; item and editor times use the item's date. On narrow screens, swipe horizontally to see the extra columns without squeezing day columns. These columns are informational and do not change saved item times.
   - To repeat a Time Item until you finish the series, choose **Recurrence > Ends > When marked as completed**. After the latest item ends, Time Management creates only the next future scheduled occurrence, skipping elapsed windows rather than backfilling them. Checks run when the page loads or refreshes and every 30 seconds while it remains open; there is no server-side background schedule when the page is closed. The schedule keeps the grid's existing UTC cadence and timezone display behavior.
-  - Each generated occurrence has its own Time Item ID and shares one RecurrenceID. On the latest occurrence, **Complete recurrence**, immediately left of the Recurrence dropdown in both editors, stops repeats for the whole series and marks that current Time Item completed. Historical items keep their individual completion states. This preserves the schedule, ending condition, identities, and all existing occurrences. Historical items show the shared status and **Go to latest occurrence**; recurrence settings are changed on the latest active item. **Recurrence completed** is the series status; **Time Item completed** appears only on individually completed items. Use **Complete recurrence**, not **None**, to end an existing conditional series.
+  - Each generated occurrence has its own Time Item ID and shares one RecurrenceID. On the latest occurrence, **Complete recurrence**, beside the Recurrence dropdown or below it in phone full view, stops repeats for the whole series and marks that current Time Item completed. Historical items keep their individual completion states. This preserves the schedule, ending condition, identities, and all existing occurrences. Historical items show the shared status and **Go to latest occurrence**; recurrence settings are changed on the latest active item. **Recurrence completed** is the series status; **Time Item completed** appears only on individually completed items. Use **Complete recurrence**, not **None**, to end an existing conditional series.
   - Active conditional recurrences use a curved upward-arrow icon with a dot and the tooltip **Repeats until marked as completed.** Completed series show a checked indicator and **Recurrence completed** in the editor. Conditional occurrences exported to Google are individual events, not unlimited Google recurrence rules; later occurrences are not automatically exported.
   - In a Time Item's context menu, select **Assign Category** to toggle its categories. On phones, the options expand inside the menu and scroll when needed; on larger screens, they open in a flyout kept within the viewport.
   - **Adjust selection time** and **Adjust Time** normally resize the chosen endpoint. If a step would reach or cross the other endpoint, both endpoints move instead, preserving the current duration. Adjustments can cross midnight; the grid follows the start into an adjacent week when needed. For example, **End -60m** on 10:00-10:30 moves the item to 09:00-09:30. Recurring items still ask which occurrences to change.
@@ -301,6 +422,12 @@ only for the current visit and does not change your account's timezone preferenc
 - **Distribute Messages** — Prepare and send communications through connected channels.
 - **Support Communities** -- Configure Discord Guardian moderation tools for communities you manage.
 - **Use Optional AI Assistants** — Get AI-assisted help drafting messages, finding scheduling slots, and configuring mailbox automation; AI features are optional and rate-limited per account (see [Limits](https://coordinationmanager.com/docs/limits)).
+  On Time Management, enabling both Calendar time items and Categories AI access lets the assistant summarize scheduled time by category for the displayed date range, including multiweek views. The summary distinguishes past and upcoming time and reports the UTC range; scheduled time is not verified time worked, and imported history may be incomplete.
+  With Create time items AI access enabled, a daily UTC time item without a start date defaults to the first current or future date in the displayed range. Unless you request an indefinite recurrence, it repeats through the last displayed date. A missing duration defaults to one hour. The proposal shows these defaults for review; nothing is saved until you approve it. A wholly past view requires a different range or an explicit start date. Use the editor to set an explicit recurrence end.
+  When offered **Approve and prepare calendar**, select it to open the Calendar Assistant and submit your request after it is ready. An unsent assistant draft is preserved first. For a weekday-only request, the assistant can use the current dated range and suggest a title; review both assumptions, the skipped dates and hours, then select **Create Coordination Calendar** yourself. Any Week cannot reliably exclude weekends indefinitely. An AI-selected draft timezone does not change your account timezone.
+  An ordinary link to the Calendar Assistant prepares the request for review instead; press **Send** to submit it. Neither option creates a calendar automatically.
+  On Your Event Calendar, the AI side panel can also include guidance controls for existing page buttons and areas. Hover or focus a control to highlight its matching page element, or activate it to use the existing control or locate the area. A control may be unavailable until earlier steps are complete; publishing still requires your review and confirmation.
+  From any page, the AI assistant can also propose two settings changes that are saved only after you choose **Approve change**: your account timezone (for example "set my timezone to Europe/Berlin"), and, with a calendar open, switching that calendar between **Any Week** and **Dates** (calendar editors only, for example "switch this calendar to Any Week"). **Cancel** discards the proposal. A proposal expires after 10 minutes or if the setting changes in the meantime; ask again to get a new one.
 - **Stay Informed** — Get notified about schedule changes and upcoming events in real time.
 - **Control Visibility** — Choose whether your calendars are **unlisted** (private link only) or **public** (discoverable).
 
@@ -389,6 +516,118 @@ collapsed; expand it to change the email or start time.
 - One email covers all of your calendars. For each calendar it lists the
   name, a link, the total participant count, and who was added, changed,
   or removed.
+
+## Creating Events from the Calendar Grid
+
+On **Coordinate Events** (`/coordinate-events`), choose **Create Event**, then
+select a continuous range on one day in the grid. Release the mouse or finger
+to open the editor. For keyboard selection, focus a slot and press Enter or
+Space. Ordinary grid selections still support the existing bulk actions.
+Choose **Cancel selection** or press Escape to leave creation mode.
+
+- **Adjust selection time** provides exact start/end dates and UTC times plus
+  earlier/later controls with selectable step intervals. Extend the dates here
+  for an overnight or multi-day event; the initial grid selection is single-day.
+- Enter a title, use **Location** in the formatting toolbar for the single
+  **Location / meeting link** field (a physical place or an HTTP/HTTPS URL),
+  and format the description using the same composer as
+  Time Management.
+- If you have one Calendar Mode, it is used automatically. With multiple modes,
+  choose **Calendar Mode** in the editor; it defaults to your active mode.
+  This selects the event's destination without switching your Time Management
+  workspace. Manual events remain grouped under the Secret Swarm network.
+- Expand **Recurrence** for weekly, biweekly, monthly, monthly-week, or custom
+  schedules and their end conditions.
+- Enable **Publish to Events Calendar** to make the event public; events are
+  private by default. Choose **Create** to save. Invalid times and save errors
+  leave the editor open so you can correct or retry without losing the draft.
+- If the saved event is excluded by a hidden network, another network's **Only**
+  setting, or **Show Only Public**, a dialog explains the current status.
+  Choose **Keep current view**, **Pin network**, **Show only this network**, or
+  **Show private events**, as applicable. These actions change your view, not
+  the event's publication status. If two filters hide it, address both.
+- Network **View** changes take effect immediately, including when **Show Only
+  Public** is enabled. Public-only and network visibility filters apply together.
+
+## Discord Event Import and Export
+
+Open **Settings -> Calendar -> Discord Events** to connect Swarm Coordinator.
+In Time Management, use **Calendar Sources -> Settings** to open Calendar
+settings even when no calendars are connected.
+The section starts collapsed, so Discord setup does not get in the way if you
+do not use it. Generate a private link key, DM it to the bot (or use `/link`),
+then check the connection. Invite the bot to the same server as your Discord
+account. Existing installations may need an administrator to grant the bot
+**Create Events** and access to the intended voice or stage channel.
+The same connection is reused by calendar event dialogs and Distribution
+messaging, but event operations do not enable announcement channels.
+Previously checked servers appear while Discord server access is refreshed.
+If the check fails, the last known list remains visible with a warning; event
+reads and changes still require a live Discord permission check. Scheduled
+events themselves are fetched from Discord rather than from this server cache.
+Switch on an individual Discord server to use its accessible scheduled events
+as a connected calendar source in Time Management and coordination calendars.
+Switching it off hides the source while preserving its sync preferences.
+Voice or stage events without an end time use the shared **Default duration
+when Discord has no end time** setting, initially 60 minutes, across all
+servers. This estimated duration affects calendar copies and busy time, not
+the event in Discord. The source refreshes from Discord;
+manual imports remain independent editable copies.
+
+- **Import:** In Coordinate Events, open **Import Events -> Import from Discord**.
+  Select a destination Calendar Mode and server, load its scheduled events,
+  and import the ones you want. Copies start private. A voice/stage event
+  without an end time uses the shared default unless you enter an end time.
+  For a recurring event, choose the recurring series or the listed single
+  session. If a single copy was already imported, you can confirm updating
+  its schedule to the series; its other edits and Calendar Mode are retained.
+  Closing the Discord import view returns to the import source chooser.
+  If a new copy is not visible in Coordinate Events, show the Secret Swarm
+  network and turn off Show Only Public.
+- **Export:** In Time Management, open a saved event's **Export -> Discord**.
+  In Coordinate Events, open a saved event and choose **Discord** under **Add to**.
+  Edit the description in the panel. Creating the Discord event first saves the
+  full preview (including any invite) to the calendar item. For a scheduled
+  series, choose **This item only** or **This and future occurrences**. Cancel
+  returns to the draft without saving or publishing. Either scope sends only
+  the displayed occurrence to Discord. If publishing fails after saving, retry
+  from the panel; the calendar edit does not need to be repeated.
+  On a coordination calendar, editors can select Discord servers alongside other
+  destinations in **Calendar Syncs**, select confirmed meetings, and choose
+  **Export to Calendar**. Exports use each saved meeting's link and details.
+  Select a Discord server and voice or stage channel under **Meeting Link ->
+  Discord** in the meeting editor, or use an external meeting link. Save the
+  meeting before exporting. A Discord channel is used when it belongs to the
+  selected destination server; otherwise its link is an external location.
+  Discord requires a future start and a location of at most 100 characters.
+  Both your account and the bot need Create Events permission. Failed exports
+  keep the selection for retry; previously exported Discord copies are not
+  created again.
+- **Invites:** For Discord-hosted meetings, add an existing server invite to
+  the exported description, or explicitly create and add a 7-day invite if
+  you and the bot have Create Invite permission. An invite does not bypass channel roles,
+  membership screening, bans, or expiry.
+
+Imports and exports are manual copies: subsequent edits, deletions, and
+attendance do not synchronize. Supported daily, weekly, and monthly Discord
+recurrence rules can be imported as recurring series; unsupported schedules are
+reported rather than silently changed. Discord occurrence-specific changes
+or cancellations are not synchronized; verify individual dates in Discord.
+Recurring exports require explicit
+confirmation to copy only the displayed saved occurrence, not the series. Discord exports
+must start in the future. Discord limits names to 100 characters, descriptions
+to 1000, and external location labels to 100; use a shorter location label for
+a long meeting URL (the full URL stays in the description).
+
+Repeated imports do not overwrite your edited copies. Repeated exports return
+the recorded Discord event instead of creating another. If an export times out,
+check Discord before retrying: creation may have completed. An administrator
+must reconcile an uncertain reservation before another creation is attempted.
+Disconnecting stops future Discord access, including Distribution messaging,
+but does not delete already imported or exported copies.
+
+Mailbox's Add to Calendar and Distribution do not offer Discord event actions.
+For an email-derived event, add it to a calendar first and export it from there.
 
 ## Managing Calendar Subscriptions
 

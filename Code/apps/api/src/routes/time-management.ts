@@ -25,7 +25,7 @@ function timeManagerStorageError(error: unknown): string {
   return safeExternalErrorMessage(error, TIME_MANAGER_STORAGE_UNAVAILABLE)
 }
 
-type ExternalCalendarKind = 'google_oauth' | 'google_public_url'
+type ExternalCalendarKind = 'google_oauth' | 'google_public_url' | 'discord_events'
 type CategoryColorDisplayStyle = 'horizontal' | 'vertical_left' | 'vertical_right'
 
 interface ModeSyncCalendar {
@@ -162,7 +162,7 @@ function normalizeModeSyncCalendars(value: unknown): ModeSyncCalendar[] {
       id,
       enabled: candidate.enabled !== false,
       sourceType: candidate.sourceType === 'external' ? 'external' : undefined,
-      externalKind: candidate.externalKind === 'google_oauth' || candidate.externalKind === 'google_public_url'
+      externalKind: candidate.externalKind === 'google_oauth' || candidate.externalKind === 'google_public_url' || candidate.externalKind === 'discord_events'
         ? candidate.externalKind
         : undefined,
       displayName: sanitizeString(candidate.displayName, 120) || undefined,

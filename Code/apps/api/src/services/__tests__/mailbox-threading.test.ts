@@ -103,12 +103,12 @@ describe('mailbox threading rules', () => {
   it('only treats explicit no-reply addresses as no-reply', () => {
     expect(hasNoReplyAddress({ fromEmail: 'no-reply@vendor.test', replyTo: null })).toBe(true)
     expect(hasNoReplyAddress({
-      fromEmail: 'no-reply-7jrk_rhsnvw8i4que6pudw@mail.anthropic.com',
-      replyTo: 'Anthropic <no-reply-7jrk_rhsnvw8i4que6pudw@mail.anthropic.com>',
+      fromEmail: 'no-reply-example_1234@vendor.test',
+      replyTo: 'Example Vendor <no-reply-example_1234@vendor.test>',
     })).toBe(true)
-    expect(hasNoReplyAddress({ fromEmail: 'emma@gmail.com', replyTo: null })).toBe(false)
+    expect(hasNoReplyAddress({ fromEmail: 'emma@example.com', replyTo: null })).toBe(false)
     expect(hasNoReplyAddress({
-      fromEmail: 'emma@gmail.com',
+      fromEmail: 'emma@example.com',
       replyTo: 'no-reply@vendor.test',
     })).toBe(true)
 
@@ -123,8 +123,8 @@ describe('mailbox threading rules', () => {
       threadingOptions({ sameNameWithoutReply: true }),
     )).toBe(true)
     expect(canMergeMessages(
-      { ...baseMessage, fromEmail: 'emma@gmail.com', replyTo: null },
-      { ...baseMessage, id: '3', fromEmail: 'other@gmail.com', replyTo: null },
+      { ...baseMessage, fromEmail: 'emma@example.com', replyTo: null },
+      { ...baseMessage, id: '3', fromEmail: 'other@example.com', replyTo: null },
       threadingOptions({ sameNameWithoutReply: true }),
     )).toBe(false)
   })
@@ -183,8 +183,8 @@ describe('mailbox threading rules', () => {
       threadingOptions({ sameEmailWithinSevenDays: true }),
     )).toBe(true)
     expect(canMergeMessages(
-      { ...baseMessage, subject: 'Rost is waiting for you to join Ristik' },
-      { ...baseMessage, id: '3', providerMessageId: 'provider-3', subject: 'You are invited to join Ristik', fromEmail: 'reports@example.com', receivedAt: '2026-09-07T11:59:59.000Z' },
+      { ...baseMessage, subject: 'A colleague is waiting for you to join Example Team' },
+      { ...baseMessage, id: '3', providerMessageId: 'provider-3', subject: 'You are invited to join Example Team', fromEmail: 'reports@example.com', receivedAt: '2026-09-07T11:59:59.000Z' },
       threadingOptions({ sameEmailWithinSevenDays: true }),
     )).toBe(true)
     expect(canMergeMessages(

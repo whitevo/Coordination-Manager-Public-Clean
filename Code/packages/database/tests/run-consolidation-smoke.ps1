@@ -8,6 +8,10 @@ $migrationRoot = Join-Path $repoRoot 'Code\packages\database\migrations'
 $assertionsPath = Join-Path $PSScriptRoot 'consolidation-smoke-assertions.sql'
 $fingerprintPath = Join-Path $PSScriptRoot 'consolidation-catalog-fingerprint.sql'
 $securityRegressionPath = Join-Path $PSScriptRoot 'user-calendar-access-security.sql'
+$calendarFormatPath = Join-Path $PSScriptRoot 'calendar-availability-format.sql'
+$aiFeedbackWorkflowPath = Join-Path $PSScriptRoot 'ai-feedback-workflow.sql'
+$aiFeedbackReplaySourcePath = Join-Path $PSScriptRoot 'ai-feedback-replay-source.sql'
+$mailboxTimeItemsPath = Join-Path $PSScriptRoot 'mailbox-time-items.sql'
 $containerName = 'cm-sql-consolidation-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $containerStarted = $false
 
@@ -171,6 +175,10 @@ $$;
   & $applyCurrentBaselines
   Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $assertionsPath -Description 'checking fresh baseline objects and invariants'
   Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $securityRegressionPath -Description 'checking user/calendar access controls on the fresh baseline'
+  Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $calendarFormatPath -Description 'checking atomic calendar type changes on the fresh baseline'
+  Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $aiFeedbackWorkflowPath -Description 'checking AI feedback group workflows on the fresh baseline'
+  Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $aiFeedbackReplaySourcePath -Description 'checking AI feedback replay source constraints on the fresh baseline'
+  Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $mailboxTimeItemsPath -Description 'checking mailbox Time Item creation on the fresh baseline'
   Assert-RerunStable -Database 'cm_fresh_smoke' -ApplyMigrations $applyCurrentBaselines -Label 'Current fresh-install baselines'
   Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $assertionsPath -Description 'checking repeated fresh baseline objects and invariants'
   Invoke-ContainerSqlFile -Database 'cm_fresh_smoke' -Path $securityRegressionPath -Description 'checking user/calendar access controls after baseline reapplication'
@@ -191,10 +199,12 @@ $$;
       Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path $file.FullName -Description "applying archived $($file.Name)"
     }
     Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path (Join-Path $migrationRoot '041_deny_direct_user_calendar_access.sql') -Description 'applying active 041 security upgrade'
+    Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path (Join-Path $migrationRoot '050_calendar_availability_format.sql') -Description 'applying active 050 calendar format upgrade'
   }
   & $applyArchivedUpgrades
   Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path $assertionsPath -Description 'checking upgraded baseline objects and invariants'
   Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path $securityRegressionPath -Description 'checking user/calendar access controls after historical upgrades'
+  Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path $calendarFormatPath -Description 'checking atomic calendar type changes after historical upgrades'
   Assert-RerunStable -Database 'cm_upgrade_smoke' -ApplyMigrations $applyArchivedUpgrades -Label 'Historical upgrades and active 041 security migration'
   Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path $assertionsPath -Description 'checking repeated upgrade objects and invariants'
   Invoke-ContainerSqlFile -Database 'cm_upgrade_smoke' -Path $securityRegressionPath -Description 'checking user/calendar access controls after upgrade reapplication'

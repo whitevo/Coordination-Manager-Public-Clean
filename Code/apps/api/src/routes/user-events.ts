@@ -12,6 +12,8 @@ import { parseUserEventWindow } from '../services/user-event-window.js'
 import { ValidationError } from '../middleware/error-handler.js'
 import { withTimeItemRecurrences } from '../services/time-item-recurrence.js'
 import { getNetworkSourceKey } from '../services/network-source-key.js'
+import { PUBLIC_SERIES_FIELDS, resolveConditionalPublicOccurrence, type PublicTimeItemSeries } from '../services/public-event-occurrence.js'
+import { fetchDiscordCalendarEvents } from '../services/discord-calendar-source.js'
 
 const router: ReturnType<typeof Router> = Router()
 
@@ -41,7 +43,7 @@ function resolveEventLocation<Event extends EventLocationFields>(event: Event) {
   return { ...event, description, location: meetingLink || sourceLocation }
 }
 
-type SyncSourceType = 'google_oauth' | 'google_public_url' | 'coordination_calendar'
+type SyncSourceType = 'google_oauth' | 'google_public_url' | 'coordination_calendar' | 'discord_events'
 
 type RecurrenceType = 'none' | 'weekly' | 'biweekly' | 'monthly' | 'monthlyWeek' | 'custom'
 type RecurrenceUnit = 'day' | 'week' | 'month'
@@ -257,11 +259,20 @@ router.get('/public', async (_req: Request, res: Response) => {
     // 1. User-published events from user_events table
     const { data: userEvents, error: ueError } = await supabaseAdmin
       .from('user_events')
-      .select('id, title, description, meeting_link, location, start_time, end_time, is_public, source_type, source_id, external_event_id, recurrence_rule, created_at, updated_at')
+      .select('id, user_id, title, description, meeting_link, location, start_time, end_time, is_public, source_type, source_id, external_event_id, recurrence_rule, recurrence_id, series_id, created_at, updated_at')
       .eq('is_public', true)
       .order('start_time', { ascending: true })
 
     if (ueError) return res.status(400).json({ error: safeErrorMessage(ueError) })
+
+    const recurrenceIds = [...new Set((userEvents || []).flatMap(event => typeof event.recurrence_id === 'string' ? [event.recurrence_id] : []))]
+    const publicSeries = new Map<string, PublicTimeItemSeries>()
+    for (let offset = 0; offset < recurrenceIds.length; offset += 100) {
+      const { data: seriesRows, error: seriesError } = await supabaseAdmin.from('time_item_recurrences')
+        .select(PUBLIC_SERIES_FIELDS).in('id', recurrenceIds.slice(offset, offset + 100))
+      if (seriesError) throw seriesError
+      for (const series of seriesRows || []) publicSeries.set(series.id, series)
+    }
 
     // Look up calendar_sources display names for google_oauth events
     const sourceIds = [...new Set((userEvents || []).map(e => e.source_id).filter(Boolean))]
@@ -298,18 +309,28 @@ router.get('/public', async (_req: Request, res: Response) => {
         if (ev.external_event_id && suspendedTargets.has(`meeting:${ev.external_event_id}`)) return false
         return true
       })
-      .map(ev => ({
-        ...resolveEventLocation(ev),
-        calendar_title: ev.source_id ? sourceDisplayNames.get(ev.source_id) || undefined : undefined,
-        network_source_key: getNetworkSourceKey(ev.source_type, ev.source_id),
-        moderation_targets: [
-          { type: 'user_event' as const, id: ev.id },
-          ...(ev.source_type === 'coordination_calendar' && sanitizeUUID(ev.external_event_id)
-            ? [{ type: 'meeting' as const, id: ev.external_event_id as string }]
-            : []),
-        ],
-        source_id: undefined, // don't expose source_id to client
-      }))
+      .map(ev => {
+        const series = ev.recurrence_id ? publicSeries.get(ev.recurrence_id) : undefined
+        if (ev.recurrence_id && (!series || series.user_id !== ev.user_id)) throw new Error('Public recurrence state is unavailable')
+        const occurrence = series ? resolveConditionalPublicOccurrence(ev, series) : ev
+        return {
+          ...resolveEventLocation(occurrence),
+          share_id: ev.recurrence_id || ev.series_id || ev.id,
+          recurrence_rule: series?.recurrence_rule || ev.recurrence_rule,
+          calendar_title: ev.source_id ? sourceDisplayNames.get(ev.source_id) || undefined : undefined,
+          network_source_key: getNetworkSourceKey(ev.source_type, ev.source_id),
+          moderation_targets: [
+            { type: 'user_event' as const, id: ev.id },
+            ...(ev.source_type === 'coordination_calendar' && sanitizeUUID(ev.external_event_id)
+              ? [{ type: 'meeting' as const, id: ev.external_event_id as string }]
+              : []),
+          ],
+          source_id: undefined, // don't expose source_id to client
+          user_id: undefined,
+          recurrence_id: undefined,
+          series_id: undefined,
+        }
+      })
 
     // 2. Meetings from public Coordination Calendars
     //    First fetch all public calendars, then their meetings
@@ -339,7 +360,7 @@ router.get('/public', async (_req: Request, res: Response) => {
 
       const { data: meetings, error: meetError } = await supabaseAdmin
         .from('meetings')
-        .select('id, calendar_id, title, description, meeting_link, start_time, end_time, created_at, updated_at')
+        .select('id, calendar_id, title, description, meeting_link, start_time, end_time, recurrence_rule, created_at, updated_at')
         .in('calendar_id', calendarIds)
         .order('start_time', { ascending: true })
 
@@ -353,6 +374,8 @@ router.get('/public', async (_req: Request, res: Response) => {
             ts && !ts.endsWith('Z') && !ts.includes('+') ? ts + 'Z' : ts
           return {
             id: `coord_${m.id}`,
+            share_id: m.id,
+            recurrence_rule: m.recurrence_rule,
             title: m.title || cal?.title || 'Meeting',
             description: m.description || null,
             meeting_link: m.meeting_link || null,
@@ -736,7 +759,7 @@ async function syncImportedSource(
   } else {
     const { data: source, error: sourceErr } = await supabaseAdmin
       .from('calendar_sources')
-      .select('id, source_type, google_access_token, google_refresh_token, token_expires_at, public_url')
+      .select('id, source_type, google_access_token, google_refresh_token, token_expires_at, public_url, discord_guild_id, discord_event_durations, is_active')
       .eq('id', sourceId)
       .eq('user_id', userId)
       .single()
@@ -749,7 +772,12 @@ async function syncImportedSource(
       throw new Error('Source type mismatch for imported events')
     }
 
-    incomingEvents = await fetchImportedEventsFromCalendarSource(source, timeMin, timeMax)
+    if (source.source_type === 'discord_events') {
+      if (!source.is_active) throw new Error('Discord calendar is disabled')
+      incomingEvents = await fetchDiscordCalendarEvents(userId, source, timeMin, timeMax)
+    } else {
+      incomingEvents = await fetchImportedEventsFromCalendarSource(source, timeMin, timeMax)
+    }
   }
 
   const normalizedIncoming = incomingEvents.map(ev => {
@@ -816,7 +844,7 @@ async function syncImportedSource(
 
   const rowsToInsert: Array<{
     user_id: string
-    source_type: 'google_oauth' | 'google_public_url' | 'coordination_calendar'
+    source_type: SyncSourceType
     source_id: string
     external_event_id: string
     title: string
@@ -1132,7 +1160,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     const coordinationHashes = new Set<string>()
     for (const event of events) {
       if (typeof event.source_id !== 'string' || event.source_id.length === 0) continue
-      if (event.source_type === 'google_oauth' || event.source_type === 'google_public_url') {
+      if (event.source_type === 'google_oauth' || event.source_type === 'google_public_url' || event.source_type === 'discord_events') {
         googleSourceIds.add(event.source_id)
       } else if (event.source_type === 'coordination_calendar') {
         coordinationHashes.add(event.source_id)
@@ -1172,7 +1200,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     const orphanIds: string[] = []
     for (const event of events) {
       if (typeof event.source_id !== 'string' || event.source_id.length === 0) continue
-      const isGoogle = event.source_type === 'google_oauth' || event.source_type === 'google_public_url'
+      const isGoogle = event.source_type === 'google_oauth' || event.source_type === 'google_public_url' || event.source_type === 'discord_events'
       const isCoordination = event.source_type === 'coordination_calendar'
       if (isGoogle && googleLookupOk && !validGoogleSourceIds.has(event.source_id)) {
         orphanIds.push(event.id)
@@ -1194,6 +1222,14 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
       } else {
         visibleEvents = events.filter((event) => !orphanIdSet.has(event.id))
       }
+    }
+    const discordIds = [...new Set(visibleEvents.filter(event => event.source_type === 'discord_events' && event.source_id).map(event => event.source_id!))]
+    if (discordIds.length > 0) {
+      const { data: activeSources, error: activeError } = await supabaseAdmin.from('calendar_sources')
+        .select('id').eq('user_id', req.userId).eq('is_active', true).in('id', discordIds)
+      if (activeError) throw activeError
+      const activeIds = new Set((activeSources || []).map(source => source.id))
+      visibleEvents = visibleEvents.filter(event => event.source_type !== 'discord_events' || (event.source_id && activeIds.has(event.source_id)))
     }
 
     res.json({
@@ -1539,7 +1575,7 @@ router.put('/sync-prefs', async (req: AuthenticatedRequest, res: Response) => {
         const sourceType = p.source_type
         const sourceId = typeof p.source_id === 'string' ? p.source_id.trim() : ''
         if (!sourceId) return null
-        if (sourceType !== 'google_oauth' && sourceType !== 'google_public_url' && sourceType !== 'coordination_calendar') {
+        if (sourceType !== 'google_oauth' && sourceType !== 'google_public_url' && sourceType !== 'coordination_calendar' && sourceType !== 'discord_events') {
           return null
         }
 
@@ -2066,7 +2102,7 @@ router.post('/sync-imports', async (req: AuthenticatedRequest, res: Response) =>
         const autoPublishNew = !!cfg.auto_publish_new
 
         if (!sourceId) return null
-        if (sourceType !== 'google_oauth' && sourceType !== 'google_public_url' && sourceType !== 'coordination_calendar') {
+        if (sourceType !== 'google_oauth' && sourceType !== 'google_public_url' && sourceType !== 'coordination_calendar' && sourceType !== 'discord_events') {
           return null
         }
 
@@ -2078,7 +2114,7 @@ router.post('/sync-imports', async (req: AuthenticatedRequest, res: Response) =>
       .from('user_events')
       .select('source_type, source_id')
       .eq('user_id', req.userId)
-      .in('source_type', ['google_oauth', 'google_public_url', 'coordination_calendar'])
+      .in('source_type', ['google_oauth', 'google_public_url', 'coordination_calendar', 'discord_events'])
       .not('source_id', 'is', null)
 
     if (importedErr) {
@@ -2096,7 +2132,7 @@ router.post('/sync-imports', async (req: AuthenticatedRequest, res: Response) =>
       const sourceId = row.source_id || ''
       if (!sourceId) continue
       const sourceType = row.source_type
-      if (sourceType !== 'google_oauth' && sourceType !== 'google_public_url' && sourceType !== 'coordination_calendar') {
+      if (sourceType !== 'google_oauth' && sourceType !== 'google_public_url' && sourceType !== 'coordination_calendar' && sourceType !== 'discord_events') {
         continue
       }
       const key = `${sourceType}:${sourceId}`
@@ -2134,7 +2170,7 @@ router.post('/sync-imports', async (req: AuthenticatedRequest, res: Response) =>
     }
 
     const results: Array<{
-      sourceType: 'google_oauth' | 'google_public_url' | 'coordination_calendar'
+      sourceType: SyncSourceType
       sourceId: string
       inserted: number
       updated: number

@@ -16,6 +16,7 @@ const mockOrder = vi.fn()
 const mockIn = vi.fn()
 const mockOr = vi.fn()
 const mockUpsert = vi.fn()
+const mockRpc = vi.fn()
 
 function createChain(): Record<string, any> {
   const chain: Record<string, any> = {
@@ -40,6 +41,7 @@ vi.mock('../../supabaseClient.js', () => ({
       mockFrom(...args)
       return createChain()
     },
+    rpc: (...args: unknown[]) => mockRpc(...args),
   },
 }))
 
@@ -378,30 +380,25 @@ describe('Calendar Routes', () => {
       expect(payload.config).toEqual({ a: 1, eventName: 'New' })
     })
 
-    it('expands every participant weekly slot across the selected date range when disabling Any Week', async () => {
-      const participants = [
-        {
-          id: 'availability-1',
-          username: 'Alex',
-          time_slots: ['2026-06-03_09:00', '2026-06-04_10:30', '2026-06-03_09:00'],
-        },
-        {
-          id: 'availability-2',
-          username: 'Sam',
-          time_slots: ['2026-06-01_12:00'],
-        },
+    it('converts participant availability in one atomic call when disabling Any Week', async () => {
+      const storedConfig = { hideDateNumbers: true, archived: true }
+      const converted = [
+        { username: 'Alex', time_slots: ['2026-06-10_09:00', '2026-06-17_09:00'] },
+        { username: 'Sam', time_slots: ['2026-06-15_12:00'] },
       ]
-      mockSingle
-        .mockResolvedValueOnce({
-          data: { id: 'cal-1', hash: 'abc1234567', config: { hideDateNumbers: true } },
-          error: null,
-        })
-        .mockResolvedValueOnce({ data: { id: 'cal-1', config: { hideDateNumbers: false } }, error: null })
-      mockOrder.mockResolvedValueOnce({ data: participants, error: null })
+      mockSingle.mockResolvedValueOnce({
+        data: { id: 'cal-1', hash: 'abc1234567', config: storedConfig, archived_at: '2026-01-01T00:00:00.000Z' },
+        error: null,
+      })
+      mockRpc.mockResolvedValueOnce({
+        data: { calendar: { id: 'cal-1', config: { hideDateNumbers: false } }, availability: converted },
+        error: null,
+      })
 
       const res = await request(app)
         .patch('/api/calendars/abc1234567')
         .send({
+          title: 'Team',
           config: {
             hideDateNumbers: false,
             customStartDate: '2026-06-10',
@@ -410,23 +407,49 @@ describe('Calendar Routes', () => {
         })
 
       expect(res.status).toBe(200)
-      expect(mockFrom).toHaveBeenCalledWith('availability')
-      expect(mockUpdate).toHaveBeenNthCalledWith(1, expect.objectContaining({
-        time_slots: [
-          '2026-06-10_09:00',
-          '2026-06-17_09:00',
-          '2026-06-24_09:00',
-          '2026-06-11_10:30',
-          '2026-06-18_10:30',
-        ],
+      expect(mockRpc).toHaveBeenCalledWith('change_calendar_slot_format', {
+        p_calendar_id: 'cal-1',
+        p_expected_config: storedConfig,
+        p_config: { hideDateNumbers: false, customStartDate: '2026-06-10', customEndDate: '2026-06-24', eventName: 'Team' },
+        p_changes: { title: 'Team', archived_at: null, listing_expires_at: null },
+      })
+      // No separate (non-atomic) writes to availability or the calendar row.
+      expect(mockFrom).not.toHaveBeenCalledWith('availability')
+      expect(mockUpdate).not.toHaveBeenCalled()
+      expect(res.body.convertedAvailability).toEqual(converted)
+    })
+
+    it('also converts participant availability atomically when enabling Any Week', async () => {
+      mockSingle.mockResolvedValueOnce({
+        data: { id: 'cal-1', hash: 'abc1234567', config: { hideDateNumbers: false, customStartDate: '2026-06-08' } },
+        error: null,
+      })
+      mockRpc.mockResolvedValueOnce({
+        data: { calendar: { id: 'cal-1' }, availability: [{ username: 'Alex', time_slots: ['2026-06-08_09:00'] }] },
+        error: null,
+      })
+
+      const res = await patch({ config: { hideDateNumbers: true, customStartDate: '2026-06-08' } })
+
+      expect(res.status).toBe(200)
+      expect(mockRpc).toHaveBeenCalledWith('change_calendar_slot_format', expect.objectContaining({
+        p_config: { hideDateNumbers: true, customStartDate: '2026-06-08' },
       }))
-      expect(mockUpdate).toHaveBeenNthCalledWith(2, expect.objectContaining({
-        time_slots: ['2026-06-15_12:00', '2026-06-22_12:00'],
-      }))
-      expect(res.body.convertedAvailability).toEqual([
-        { username: 'Alex', time_slots: ['2026-06-10_09:00', '2026-06-17_09:00', '2026-06-24_09:00', '2026-06-11_10:30', '2026-06-18_10:30'] },
-        { username: 'Sam', time_slots: ['2026-06-15_12:00', '2026-06-22_12:00'] },
-      ])
+      expect(res.body.convertedAvailability).toEqual([{ username: 'Alex', time_slots: ['2026-06-08_09:00'] }])
+    })
+
+    it('returns 409 without saving when the calendar changed before the type switch committed', async () => {
+      mockSingle.mockResolvedValueOnce({
+        data: { id: 'cal-1', hash: 'abc1234567', config: { hideDateNumbers: false } },
+        error: null,
+      })
+      mockRpc.mockResolvedValueOnce({ data: null, error: { code: 'CM409', message: 'Calendar settings changed.' } })
+
+      const res = await patch({ config: { hideDateNumbers: true } })
+
+      expect(res.status).toBe(409)
+      expect(res.body.error).toBe('CALENDAR_CHANGED')
+      expect(mockUpdate).not.toHaveBeenCalled()
     })
 
     it('does not update calendar settings when the conversion range is invalid', async () => {

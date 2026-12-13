@@ -1569,3 +1569,49 @@ CREATE INDEX IF NOT EXISTS idx_guardian_action_log_actor_user
 COMMENT ON COLUMN public.guardian_action_log.actor_user_id IS
   'Platform user (moderator) who performed a manual action such as unban/unmute; NULL for bot actions.';
 -- END SOURCE: 037_guardian_undo_actions.sql
+
+-- BEGIN SOURCE: 042_guardian_image_spam.sql
+ALTER TABLE public.guardian_bot_config
+  ADD COLUMN IF NOT EXISTS image_spam_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS image_spam_timeout_seconds INTEGER NOT NULL DEFAULT 60;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.guardian_bot_config'::regclass
+      AND conname = 'guardian_image_spam_timeout_check'
+  ) THEN
+    ALTER TABLE public.guardian_bot_config
+      ADD CONSTRAINT guardian_image_spam_timeout_check
+      CHECK (image_spam_timeout_seconds BETWEEN 1 AND 2419200);
+  END IF;
+END $$;
+
+COMMENT ON COLUMN public.guardian_bot_config.image_spam_enabled
+  IS 'Detect byte-identical image attachments posted by one user across channels within 60 seconds.';
+COMMENT ON COLUMN public.guardian_bot_config.image_spam_timeout_seconds
+  IS 'Discord timeout duration for cross-channel duplicate image spam, in seconds.';
+-- END SOURCE: 042_guardian_image_spam.sql
+
+-- BEGIN SOURCE: 043_guardian_image_spam_rule_group.sql
+INSERT INTO public.guardian_rule_groups (
+  id, name, description, is_enabled,
+  action_delete_message, action_timeout_member, action_timeout_duration, action_ban_member
+) VALUES (
+  'a0420000-0000-4000-8000-000000000001',
+  'Cross-channel image spam',
+  'System detector: identical image posted across multiple channels within 60 seconds. Enable and configure per server in Server Settings; no regex rules.',
+  TRUE, TRUE, TRUE, 60, FALSE
+)
+ON CONFLICT (id) DO NOTHING;
+
+UPDATE public.guardian_flagged_messages
+SET matched_rule_group_id = 'a0420000-0000-4000-8000-000000000001'
+WHERE matched_rule_group_id IS NULL
+  AND matched_rule_group_name = 'Cross-channel image spam';
+
+UPDATE public.guardian_action_log
+SET matched_rule_group_id = 'a0420000-0000-4000-8000-000000000001'
+WHERE matched_rule_group_id IS NULL
+  AND matched_rule_group_name = 'Cross-channel image spam';
+-- END SOURCE: 043_guardian_image_spam_rule_group.sql

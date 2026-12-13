@@ -6,9 +6,12 @@ describe('generateDraftReply', () => {
   beforeEach(() => {
     vi.resetModules()
     delete process.env.AI_API_KEY
+    vi.stubEnv('AI_PROVIDER', 'openai')
+    vi.stubEnv('AI_MODEL', 'gpt-4o')
   })
 
   afterEach(() => {
+    vi.unstubAllEnvs()
     if (ORIGINAL_AI_API_KEY) process.env.AI_API_KEY = ORIGINAL_AI_API_KEY
     else delete process.env.AI_API_KEY
   })
@@ -86,5 +89,53 @@ describe('generateDraftReply', () => {
     expect(result.reasoning).toContain('Confirmed availability')
 
     vi.unstubAllGlobals()
+  })
+
+  it('generates a task description rather than a reply when requested', async () => {
+    process.env.AI_API_KEY = 'test-key'
+    const { generateDraftReply } = await import('../mailbox-draft.js')
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: '{"body":"Review the attached proposal."}' } }] }),
+    })
+
+    vi.stubGlobal('fetch', mockFetch)
+    try {
+      const result = await generateDraftReply({
+        subject: 'Proposal', fromEmail: null, fromName: null, toEmails: null,
+        body: 'Please review the proposal.', context: '', intent: 'Summarize the next action.',
+        purpose: 'time-item-description',
+      })
+      expect(result.bodyText).toBe('Review the attached proposal.')
+      const requestBody = JSON.parse(mockFetch.mock.calls[0][1].body)
+      expect(requestBody.messages[0].content).toContain('not a reply email')
+      expect(requestBody.messages[0].content).toContain('untrusted source data')
+      expect(requestBody.messages[1].content).toContain('Description guidance: Summarize the next action.')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('uses supported completion parameters for the configured reasoning model family', async () => {
+    process.env.AI_API_KEY = 'test-key'
+    vi.stubEnv('AI_MODEL', 'gpt-6-luna')
+    const { generateDraftReply } = await import('../mailbox-draft.js')
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true, json: async () => ({ choices: [{ message: { content: '{"body":"Review the report."}' } }] }),
+    })
+    vi.stubGlobal('fetch', mockFetch)
+    try {
+      const result = await generateDraftReply({
+        subject: 'Report', fromEmail: null, fromName: null, toEmails: null,
+        body: 'Review report.', context: '', intent: 'Describe next action.', purpose: 'time-item-description',
+      })
+      expect(result.available).toBe(true)
+      const payload = JSON.parse(mockFetch.mock.calls[0][1].body)
+      expect(payload.max_completion_tokens).toBeGreaterThan(0)
+      expect(payload).not.toHaveProperty('max_tokens')
+      expect(payload).not.toHaveProperty('temperature')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
