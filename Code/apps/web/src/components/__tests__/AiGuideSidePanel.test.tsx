@@ -204,6 +204,21 @@ describe('AiGuideSidePanel', () => {
     expect(screen.queryByRole('link', { name: 'script' })).not.toBeInTheDocument()
   })
 
+  it('renders markup in link text and destinations without creating HTML elements or attributes', () => {
+    sessionStorage.setItem('cm-ai-guide-messages', JSON.stringify([{
+      role: 'assistant',
+      content: '[<img src=x onerror=alert(1)>](https://example.com/"onmouseover="alert) <svg onload=alert(1)>',
+      timestamp: new Date().toISOString(),
+    }]))
+    const { container } = render(<MemoryRouter><AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} /></MemoryRouter>)
+
+    const link = screen.getByRole('link', { name: '<img src=x onerror=alert(1)>' })
+    expect(link).toHaveAttribute('href', 'https://example.com/"onmouseover="alert')
+    expect(link).not.toHaveAttribute('onmouseover')
+    expect(container.querySelector('img, svg[onload]')).not.toBeInTheDocument()
+    expect(screen.getByText(/<svg onload=alert\(1\)>/)).toBeInTheDocument()
+  })
+
   it('opens the AI feedback list from the header shortcut', () => {
     const onClose = vi.fn()
     render(
