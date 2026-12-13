@@ -23,16 +23,12 @@ describe('TimeManagement editor interaction regressions', () => {
   const openFullView = async (): Promise<HTMLElement> => {
     await screen.findByRole('heading', { name: 'Time Management' })
     fireEvent.click(screen.getByTitle('Open full view editor'))
-    await screen.findByRole('button', { name: 'Collapse' }, { timeout: 5000 })
-
-    const editor = document.querySelector('div.fixed.inset-0 .markdown-editor') as HTMLElement | null
-    expect(editor).toBeTruthy()
-
-    if (!editor) {
-      throw new Error('Expected modal editor to be present')
-    }
-
-    return editor
+    const overlay = await screen.findByTestId('full-editor-overlay', {}, { timeout: 5000 })
+    return waitFor(() => {
+      const editor = overlay.querySelector<HTMLElement>('.markdown-editor')
+      if (!editor) throw new Error('Expected modal editor to be present')
+      return editor
+    }, { timeout: 5000 })
   }
 
   const pasteText = (editor: HTMLElement, text: string): void => {
