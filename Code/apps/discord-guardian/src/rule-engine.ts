@@ -31,8 +31,8 @@ export const REACTION_LABELS: Record<ReactionKind, string> = {
 // ─── Rule Compilation ─────────────────────────────────────────────────
 
 export interface CompiledRule {
-  id: string
-  groupId: string
+  id: string | null
+  groupId: string | null
   groupName: string
   regex: RegExp
   originalPattern: string
@@ -71,11 +71,13 @@ export function compilePattern(pattern: string, type: 'regex' | 'wildcard'): Reg
 
 // ─── Obfuscation Normalisation ────────────────────────────────────────
 
-const OBFUSCATION_STRIP_RE = /[\\<>*_~`|\u200B-\u200D\u2060\uFEFF]/g
+const OBFUSCATION_STRIP_RE = /[<>*_~`|\u200B-\u200D\u2060\uFEFF]/g
+const DISCORD_INVITE_RE = /discord(?:app)?[.\u3002\uFF0E\uFF61]com[/\\]+invite(?:[/\\]+[a-z0-9-]+)?|discord[.\u3002\uFF0E\uFF61]gg[/\\]+[a-z0-9-]+/gi
 
 export function deobfuscate(text: string): string {
   if (!text) return text
   return text
+    .replace(/\\/g, '')
     .replace(OBFUSCATION_STRIP_RE, '')
     .replace(/(^|\n)\s*>+\s?/g, '$1')
     .replace(/[ \t]+/g, ' ')
@@ -102,6 +104,12 @@ export function buildScanVariants(text: string): Array<{ text: string; isNormali
   push(stripped)
   push(joinLetterSpacing(stripped))
   push(stripped.replace(/\s+/g, ''))
+  // Preserve path backslashes until known invite URLs have been canonicalised.
+  const compact = text.replace(OBFUSCATION_STRIP_RE, '').replace(/\s+/g, '')
+  const invitesNormalised = compact.replace(DISCORD_INVITE_RE, url =>
+    url.replace(/[\u3002\uFF0E\uFF61]/g, '.').replace(/\\/g, '/')
+  )
+  if (invitesNormalised !== compact) push(deobfuscate(invitesNormalised))
   return variants
 }
 

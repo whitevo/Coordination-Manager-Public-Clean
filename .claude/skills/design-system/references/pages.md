@@ -53,6 +53,7 @@ fallback). Adding a page = new lazy import + route entry; pages live in
 | `/admin/users` | UserListPage | `admin.users` |
 | `/admin/oversight` | PlatformOversightPage | `admin.oversight` |
 | `/admin/network-relations` | NetworkRelationsPage | `admin.network-relations` |
+| `/admin/swarm-archive` | SwarmArchivePage | `admin.swarm-archive` (admin only; Swarm Archive timeline change requests, one row per change) |
 | `/user-management` | UserManagementPage | `user-management` |
 | `/guardian` | GuardianPage | `guardian` |
 

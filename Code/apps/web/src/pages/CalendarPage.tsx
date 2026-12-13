@@ -13,8 +13,10 @@ import { CalendarQuickToolButton } from '../components/calendar-quick-tool-butto
 import { QUICK_PIN_BUTTON_BASE_CLASS, QUICK_PIN_BUTTON_PINNED_CLASS, QUICK_PIN_BUTTON_UNPINNED_CLASS, QUICK_PIN_BUTTON_STYLE } from '../components/quick-pin-button-styles'
 import LearnerHelpIcon from '../components/LearnerHelpIcon'
 import { useLearnerMode } from '../contexts/LearnerModeContext'
-import { useAiAssistant } from '../contexts/AiAssistantContext'
+import { useAiAssistant, type AiPageContext, type AiAssistantCta } from '../contexts/AiAssistantContext'
+import { CALENDAR_HANDOFF_APPROVED_EVENT, calendarCreationProposal, extractCalendarHandoff, isCoordinationCalendarCreationRequest } from '../lib/ai-calendar-handoff'
 import { buildAiEvaluation, isMutationRequest, type AiEvaluation, type AiRetryRequest } from '../lib/ai-evaluation'
+import { AI_PREFERENCE_APPLIED_EVENT, type AiPreferenceApplied } from '../lib/ai-preference-actions'
 
 interface CalendarAiResult {
   message: string
@@ -22,11 +24,13 @@ interface CalendarAiResult {
   systemPrompt?: string
   evaluation?: AiEvaluation
   retryToken?: string
+  ctas?: AiAssistantCta[]
 }
 import { LeftPanelPortal, RightPanelPortal } from '../contexts/LayoutContext'
 import { useMobileNavigationPanelDismiss } from '../hooks/use-mobile-navigation-panel-dismiss'
 import MeetingSidePanel from '../components/MeetingSidePanel'
-import { isSafeUrl, resolveMeetingTitle } from '../lib/calendar-utils'
+import { discordChannelFromLink, discordError } from '@/lib/discord-events'
+import { isSafeUrl, mapCellIdToWeek, resolveMeetingTitle } from '../lib/calendar-utils'
 import { OVERLAY_LAYER_CLASS, OVERLAY_SCRIM } from '../lib/overlay-layers'
 import { useOverlayLayer } from '../lib/use-overlay-layer'
 import { useToast } from '../components/Toast'
@@ -312,6 +316,7 @@ export default function CalendarPage() {
   const [isStartDateLocked, setIsStartDateLocked] = useState<boolean>(false)
   const [isEndDateLocked, setIsEndDateLocked] = useState<boolean>(false)
   const tzState = useTimezones()
+  const setDraftPrimaryTimezone = tzState.setPrimary
   const selectedTimezone = tzState.primary
   const persistPrimaryTimezone = useCallback(async (timezone: string) => {
     if (!isAuthenticated || !user || user.timezone === timezone) return
@@ -663,15 +668,17 @@ export default function CalendarPage() {
   const [isCreatingMeeting, setIsCreatingMeeting] = useState(false)
   const [meetingCreationSelection, setMeetingCreationSelection] = useState<Set<string>>(new Set())
   const [selectedMeetingsForExport, setSelectedMeetingsForExport] = useState<Set<number>>(new Set())
+  const [confirmDiscordOccurrences, setConfirmDiscordOccurrences] = useState(false)
   const modeExportIdsRef = useRef(new Map<string, string>())
   const completedGoogleExportsRef = useRef(new Set<string>())
   
   // Google Calendar sources state
   const [calendarSources, setCalendarSources] = useState<Array<{
     id: string
-    source_type: 'google_oauth' | 'google_public_url'
+    source_type: 'google_oauth' | 'google_public_url' | 'discord_events'
     google_email: string | null
     public_url: string | null
+    discord_guild_id?: string | null
     display_name: string
     color: string
     is_active: boolean
@@ -811,7 +818,18 @@ export default function CalendarPage() {
   const [_aiError, setAiError] = useState('')
   const [_aiAvailable, setAiAvailable] = useState<boolean | null>(null)
   const { setPageContext } = useAiAssistant()
-  const handleAiSubmitRef = useRef<((message: string, retry?: AiRetryRequest) => Promise<CalendarAiResult>) | null>(null)
+  const handleAiSubmitRef = useRef<AiPageContext['onSubmit'] | null>(null)
+  const approvedCalendarHandoffRef = useRef(false)
+  const [aiCalendarReadyForReview, setAiCalendarReadyForReview] = useState(false)
+
+  useEffect(() => {
+    const handleApprovedHandoff = () => {
+      approvedCalendarHandoffRef.current = true
+      setAiCalendarReadyForReview(false)
+    }
+    window.addEventListener(CALENDAR_HANDOFF_APPROVED_EVENT, handleApprovedHandoff)
+    return () => window.removeEventListener(CALENDAR_HANDOFF_APPROVED_EVENT, handleApprovedHandoff)
+  }, [])
 
   // Unmarked weeks warning state (for multi-week availability ranges)
   const [unmarkedWeeksWarning, setUnmarkedWeeksWarning] = useState<{ direction: 'prev' | 'next' | 'both' } | null>(null)
@@ -1634,6 +1652,58 @@ export default function CalendarPage() {
     }
   }
 
+  // Reload the calendar type, range and converted availability after the type
+  // changed elsewhere (an approved AI change, another editor, or a 409 on save).
+  const refreshCalendarType = async () => {
+    if (!roomHash) return
+    try {
+      const res = await apiClient.get(`/api/calendars/${roomHash}`)
+      const config: unknown = res.data?.config
+      const loaded = isRecord(config) ? config : {}
+      const anyWeek = loaded.hideDateNumbers === true
+      setHideDateNumbers(anyWeek)
+      setIsCalendarArchivedSetting(anyWeek && loaded.archived === true)
+      if (typeof loaded.customStartDate === 'string') setCustomStartDate(loaded.customStartDate)
+      if (typeof loaded.customEndDate === 'string') setCustomEndDate(loaded.customEndDate)
+      if (anyWeek) {
+        setCurrentWeekStart(startOfWeek(new Date(), { weekStartsOn: 1 }))
+      } else if (typeof loaded.customStartDate === 'string') {
+        const start = parse(loaded.customStartDate, 'yyyy-MM-dd', new Date())
+        if (isValid(start)) setCurrentWeekStart(startOfWeek(start, { weekStartsOn: 1 }))
+      }
+      // Drafts and previews were computed for the previous type.
+      setCurrentSelection(new Set())
+      setWeeklySelectionsBackup(null)
+      setIsEditingSettings(false)
+      setOriginalSettingsBackup(null)
+      await loadAvailabilityFromDatabase(roomHash)
+    } catch (error) {
+      console.error('Error reloading calendar type:', error)
+    }
+  }
+  const refreshCalendarTypeRef = useRef(refreshCalendarType)
+  refreshCalendarTypeRef.current = refreshCalendarType
+
+  /** Returns true when an availability write was rejected because the calendar type changed. */
+  const handleCalendarTypeConflict = (error: unknown): boolean => {
+    const response = (error as { response?: { status?: number; data?: { error?: string; message?: string } } }).response
+    if (response?.status !== 409 || response.data?.error !== 'CALENDAR_FORMAT_CHANGED') return false
+    showToast(response.data.message || 'This calendar was switched between Any Week and Dates. It has been reloaded; please mark your times again.', 'error')
+    void refreshCalendarTypeRef.current()
+    return true
+  }
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<AiPreferenceApplied>).detail
+      if (detail?.type === 'set_calendar_type' && roomHash && detail.calendarHash === roomHash) {
+        void refreshCalendarTypeRef.current()
+      }
+    }
+    window.addEventListener(AI_PREFERENCE_APPLIED_EVENT, handler)
+    return () => window.removeEventListener(AI_PREFERENCE_APPLIED_EVENT, handler)
+  }, [roomHash])
+
   // Function to load meetings from database
   const loadMeetingsFromDatabase = async (calendarHash: string) => {
     try {
@@ -1770,7 +1840,9 @@ export default function CalendarPage() {
     setSourcesLoading(true)
     try {
       const res = await apiClient.get('/api/calendar-sources')
-      const sources = res.data.sources || []
+      const sources = (res.data.sources || []).filter((source: { source_type: string; is_active: boolean }) =>
+        source.source_type !== 'discord_events' || source.is_active
+      )
       setCalendarSources(sources)
       // Restore remembered calendar selections from localStorage
       const stored = localStorage.getItem('calendarSourceSelections')
@@ -1821,7 +1893,7 @@ export default function CalendarPage() {
 
   const activeGoogleSourceIds = useMemo(
     () => calendarSources
-      .filter(s => checkedSourceIds.has(s.id) && (s.source_type === 'google_oauth' || s.source_type === 'google_public_url'))
+      .filter(s => checkedSourceIds.has(s.id) && (s.source_type === 'google_oauth' || s.source_type === 'google_public_url' || s.source_type === 'discord_events'))
       .map(s => s.id),
     [calendarSources, checkedSourceIds]
   )
@@ -2014,7 +2086,7 @@ export default function CalendarPage() {
 
     const availableIds = new Set<string>()
     for (const source of calendarSources) {
-      if (source.is_active && (source.source_type === 'google_oauth' || source.source_type === 'google_public_url')) {
+      if (source.is_active && (source.source_type === 'google_oauth' || source.source_type === 'google_public_url' || source.source_type === 'discord_events')) {
         availableIds.add(source.id)
       }
     }
@@ -2141,7 +2213,12 @@ export default function CalendarPage() {
     s => checkedSourceIds.has(s.id) && s.source_type === 'google_oauth'
   )
   const hasExportTargets = checkedExportableSources.length > 0
-  const hasMeetingExportTargets = isAuthenticated && (hasExportTargets || activeSecretSwarmModeIds.length > 0)
+  const checkedDiscordSources = calendarSources.filter(
+    s => checkedSourceIds.has(s.id) && s.source_type === 'discord_events'
+  )
+  const hasStandardMeetingExportTargets = isAuthenticated && (hasExportTargets || activeSecretSwarmModeIds.length > 0)
+  const hasDiscordMeetingExportTargets = isAuthenticated && (isCreator || hasEditPermission) && checkedDiscordSources.length > 0
+  const hasMeetingExportTargets = hasStandardMeetingExportTargets || hasDiscordMeetingExportTargets
 
   // Check if there's pending calendar data to restore (only relevant when authenticated)
   const hasPendingRestore = !hash && isAuthenticated && !!readStorageValue(localStorage, 'pendingCalendarData')
@@ -2211,25 +2288,7 @@ export default function CalendarPage() {
   useEffect(() => {
     if (!hash && isAuthenticated) {
       const saved = localStorage.getItem('pendingCalendarData')
-      if (saved) {
-        try {
-          const data = JSON.parse(saved)
-          if (data.eventName) setEventName(data.eventName)
-          if (data.customStartDate) setCustomStartDate(data.customStartDate)
-          if (data.customEndDate) setCustomEndDate(data.customEndDate)
-          if (data.calendarVisibility) setCalendarVisibility(data.calendarVisibility)
-          if (data.timeInterval) setTimeInterval(data.timeInterval)
-          if (data.startHour !== undefined) setStartHour(data.startHour)
-          if (data.endHour !== undefined) setEndHour(data.endHour)
-          if (data.skippedDays) setSkippedDays(new Set(data.skippedDays))
-        } catch (e) {
-          console.warn('Failed to restore pending calendar data:', e)
-        }
-        localStorage.removeItem('pendingCalendarData')
-      }
-
       // For Google accounts, apply saved calendar settings (start/end hour, time interval)
-      // These override both defaults and any pending data values
       // Falls back to Settings page defaults if user hasn't saved settings yet
       if (!isTraveler) {
         const DEFAULT_CALENDAR_SETTINGS = {
@@ -2252,8 +2311,27 @@ export default function CalendarPage() {
         setTimeInterval(settings.defaultTimeInterval as 15 | 30 | 60)
         setUserDateFormat(normalizeUserDateFormat(settings.dateFormat))
       }
+
+      if (saved) {
+        try {
+          const data = JSON.parse(saved)
+          if (data.eventName) setEventName(data.eventName)
+          if (data.customStartDate) setCustomStartDate(data.customStartDate)
+          if (data.customEndDate) setCustomEndDate(data.customEndDate)
+          if (data.calendarVisibility) setCalendarVisibility(data.calendarVisibility)
+          if (data.timeInterval) setTimeInterval(data.timeInterval)
+          if (data.startHour !== undefined) setStartHour(data.startHour)
+          if (data.endHour !== undefined) setEndHour(data.endHour)
+          if (data.skippedDays) setSkippedDays(new Set(data.skippedDays))
+          if (typeof data.hideDateNumbers === 'boolean') setHideDateNumbers(data.hideDateNumbers)
+          if (typeof data.selectedTimezone === 'string') setDraftPrimaryTimezone(data.selectedTimezone, { persist: false })
+        } catch (e) {
+          console.warn('Failed to restore pending calendar data:', e)
+        }
+        localStorage.removeItem('pendingCalendarData')
+      }
     }
-  }, [hash, isAuthenticated, isTraveler])
+  }, [hash, isAuthenticated, isTraveler, setDraftPrimaryTimezone])
 
   // Check AI assistant availability (once, on mount  — works for both travelers and verified)
   useEffect(() => {
@@ -2295,9 +2373,17 @@ export default function CalendarPage() {
   }, [timeInterval, startHour, endHour])
 
   // Handle AI operational assistant submission (called by global AI panel via context)
-  const handleAiSubmit = useCallback(async (message: string, retry?: AiRetryRequest): Promise<CalendarAiResult> => {
+  const handleAiSubmit = useCallback(async (
+    message: string,
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>,
+    retry?: AiRetryRequest,
+  ): Promise<CalendarAiResult> => {
     const trimmed = message.trim()
     if (!trimmed) return { message: 'Please enter a message.' }
+
+    if (roomHash && isCoordinationCalendarCreationRequest(trimmed)) {
+      return calendarCreationProposal(message)
+    }
 
     setAiSending(true)
     setAiError('')
@@ -2549,16 +2635,23 @@ export default function CalendarPage() {
         }
 
         // Store the conversation for the AI panel
-        const responseText = data.explanation || 'Action completed.'
+        const handoff = extractCalendarHandoff(data.explanation || 'Action completed.')
+        const responseText = handoff.message
 
         // Show AI explanation
         if (data.explanation) {
-          setAiNotifications({ general: data.explanation })
+          setAiNotifications({ general: responseText })
         }
 
         return {
           message: responseText,
           action: data.action,
+          ctas: handoff.handoff && data.action === 'none'
+            ? [
+                { label: 'Approve and prepare calendar', to: '/calendar', prefillPrompt: message, autoSubmitCalendarHandoff: true },
+                { label: 'Cancel', dismissProposal: true },
+              ]
+            : undefined,
           systemPrompt: data.systemPrompt,
           evaluation: buildAiEvaluation(evaluationIssues),
           retryToken: data.retryToken,
@@ -2580,21 +2673,59 @@ export default function CalendarPage() {
 
       const { data } = await apiClient.post('/api/ai-chat/calendar', {
         message: trimmed,
+        history,
         currentConfig,
         preferredModel: user?.themePreferences?.aiSettings?.preferredModel || 'openai',
         ...(retry ?? {}),
       })
 
       // Apply changes returned by the AI
-      const changes = data.changes || {}
+      const proposedChanges = data.changes || {}
+      const clarificationRequested = data.needsClarification === true
+      let changes = clarificationRequested ? {} : proposedChanges
       const configIssues: string[] = []
+      let blockedWeekdayChanges = false
+      if (clarificationRequested && Object.keys(proposedChanges).length > 0) {
+        configIssues.push('The assistant requested clarification but also returned changes; none were applied.')
+      }
       const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
       for (const key of ['startDate', 'endDate'] as const) {
         if (changes[key] !== undefined && !(typeof changes[key] === 'string' && DATE_RE.test(changes[key]))) {
           configIssues.push(`changes.${key} must be a YYYY-MM-DD string; got ${JSON.stringify(changes[key])}. It was not applied.`)
         }
+        if (data.weekdaysOnly === true && !clarificationRequested) {
+          const effectiveStart = typeof changes.startDate === 'string' ? changes.startDate : customStartDate
+          const effectiveEnd = typeof changes.endDate === 'string' ? changes.endDate : customEndDate
+          const rangeStart = parse(effectiveStart, 'yyyy-MM-dd', new Date())
+          const rangeEnd = parse(effectiveEnd, 'yyyy-MM-dd', new Date())
+          const anyWeek = typeof changes.hideDateNumbers === 'boolean' ? changes.hideDateNumbers : hideDateNumbers
+          if (anyWeek || !isValid(rangeStart) || !isValid(rangeEnd)
+            || format(rangeStart, 'yyyy-MM-dd') !== effectiveStart || format(rangeEnd, 'yyyy-MM-dd') !== effectiveEnd
+            || rangeStart > rangeEnd || differenceInDays(rangeEnd, rangeStart) > MAX_WEEKLY_PREVIEW_DAYS) {
+            configIssues.push('Weekday exclusions need a valid dated range; no changes were applied.')
+            blockedWeekdayChanges = true
+            changes = {}
+          } else {
+            const nextSkips = new Set(skippedDays)
+            if (Array.isArray(changes.skipDays)) {
+              changes.skipDays.forEach((day: unknown) => {
+                if (typeof day === 'string') nextSkips.add(day)
+              })
+            }
+            for (let day = rangeStart; day <= rangeEnd; day = addDays(day, 1)) {
+              if (getDay(day) === 0 || getDay(day) === 6) nextSkips.add(format(day, 'yyyy-MM-dd'))
+            }
+            changes = { ...changes, skipDays: Array.from(nextSkips) }
+          }
+        }
       }
-      if (Object.keys(changes).length === 0 && isMutationRequest(trimmed)) {
+      const needsClarification = clarificationRequested
+        && typeof data.explanation === 'string'
+        && data.explanation.trim().length > 0
+      if (clarificationRequested && !needsClarification) {
+        configIssues.push('The assistant requested clarification without providing a question; no changes were applied.')
+      }
+      if (Object.keys(changes).length === 0 && !needsClarification && isMutationRequest(trimmed)) {
         configIssues.push('The request asks for a calendar change, but "changes" was empty, so nothing was configured.')
       }
       if (changes.startDate && typeof changes.startDate === 'string' && DATE_RE.test(changes.startDate)) setCustomStartDate(changes.startDate)
@@ -2606,7 +2737,7 @@ export default function CalendarPage() {
         setEndHour(Math.max(1, Math.min(24, changes.endHour)))
       }
       if (changes.timezone && typeof changes.timezone === 'string') {
-        handlePrimaryTimezoneChange(changes.timezone)
+        setDraftPrimaryTimezone(changes.timezone, { persist: false })
       }
       if (changes.eventName !== undefined && typeof changes.eventName === 'string') setEventName(changes.eventName)
       if (changes.visibility && (changes.visibility === 'public' || changes.visibility === 'unlisted')) {
@@ -2618,9 +2749,13 @@ export default function CalendarPage() {
       if (Array.isArray(changes.skipDays)) {
         setSkippedDays(new Set(changes.skipDays as string[]))
       }
+      if (approvedCalendarHandoffRef.current) {
+        if (clarificationRequested || configIssues.length > 0) setAiCalendarReadyForReview(false)
+        else if (Object.keys(changes).length > 0) setAiCalendarReadyForReview(true)
+      }
 
       // Build group notifications from API response
-      const groupReasons = data.groupReasons || {}
+      const groupReasons = clarificationRequested || blockedWeekdayChanges ? {} : data.groupReasons || {}
       const hasGroupReasons = Object.keys(groupReasons).length > 0
       const notifications: typeof aiNotifications = {}
 
@@ -2628,6 +2763,8 @@ export default function CalendarPage() {
         if (groupReasons.nameVisibility) notifications.nameVisibility = groupReasons.nameVisibility
         if (groupReasons.availabilityRange) notifications.availabilityRange = groupReasons.availabilityRange
         if (groupReasons.calendarParams) notifications.calendarParams = groupReasons.calendarParams
+      } else if (blockedWeekdayChanges) {
+        notifications.general = 'Weekday exclusions need a valid dated range; no changes were applied.'
       } else if (data.explanation) {
         // Fallback: show explanation as a general notification
         notifications.general = data.explanation
@@ -2637,7 +2774,8 @@ export default function CalendarPage() {
         setAiNotifications(notifications)
       }
 
-      const responseText = data.explanation || Object.values(data.groupReasons || {}).join(' ') || 'Configuration updated.'
+      const responseText = (blockedWeekdayChanges ? notifications.general : data.explanation) || Object.values(groupReasons).join(' ')
+        || (clarificationRequested ? 'No changes were applied.' : 'Configuration updated.')
       return {
         message: responseText,
         action: 'configure',
@@ -2656,7 +2794,7 @@ export default function CalendarPage() {
       currentSelection, combinedBusyBlocks, username, user, calendarVisibility, selectedTimezone, eventName, calendarTitle, hideDateNumbers,
       hasExportTargets, checkedExportableSources, confirmedMeetings,
       generateTimeSlots, hasEditPermission, isCreator, activeGoogleSourceIds,
-      activeSecretSwarmModeIds, modeColors, timeManagementEvents, handlePrimaryTimezoneChange])
+      activeSecretSwarmModeIds, modeColors, timeManagementEvents, setDraftPrimaryTimezone])
 
   // Keep ref to latest submit handler so the useEffect below doesn't depend on it
   handleAiSubmitRef.current = handleAiSubmit
@@ -2682,7 +2820,7 @@ export default function CalendarPage() {
       placeholder: isRoomMode
         ? 'e.g. "mark me available everywhere except where I\'m busy"'
         : 'Share context  -- I\'ll help draft your Coordination Calendar',
-      onSubmit: (msg: string, _history, retry) => handleAiSubmitRef.current!(msg, retry),
+      onSubmit: (msg: string, history, retry) => handleAiSubmitRef.current!(msg, history, retry),
     })
     return () => setPageContext(null)
   }, [roomHash, setPageContext])
@@ -3332,15 +3470,7 @@ export default function CalendarPage() {
   // (customStartDate) week so stored data is always consistent
   const mapCellIdToOriginalWeek = (cellId: string): string => {
     if (!hideDateNumbers || !customStartDate) return cellId
-    const [dateStr, timeStr] = cellId.split('_')
-    const cellDate = parse(dateStr, 'yyyy-MM-dd', new Date())
-    if (!isValid(cellDate)) return cellId
-    const origStart = startOfWeek(parse(customStartDate, 'yyyy-MM-dd', new Date()), { weekStartsOn: 1 })
-    const dayOfWeek = getDay(cellDate) // 0=Sun..6=Sat
-    // Convert JS day (0=Sun) to Mon-based offset: Mon=0..Sun=6
-    const monOffset = dayOfWeek === 0 ? 6 : dayOfWeek - 1
-    const origDate = addDays(origStart, monOffset)
-    return `${format(origDate, 'yyyy-MM-dd')}_${timeStr}`
+    return mapCellIdToWeek(cellId, parse(customStartDate, 'yyyy-MM-dd', new Date()))
   }
 
   // For weekly availability: find all saved cellIds that match a given cellId by day-of-week + time
@@ -3399,14 +3529,15 @@ export default function CalendarPage() {
           calendar_hash: roomHash,
           username: username.trim(),
           time_slots: Array.from(slotsToSave),
-          mode: 'add'
+          mode: 'add',
+          any_week: hideDateNumbers,
         })
         if (isAuthenticated && !isFollowing) {
           setIsFollowing(true)
         }
       } catch (error) {
         console.error('Error adding availability:', error)
-        alert('Failed to add availability to database')
+        if (!handleCalendarTypeConflict(error)) alert('Failed to add availability to database')
       }
     }
     
@@ -3480,11 +3611,12 @@ export default function CalendarPage() {
           calendar_hash: roomHash,
           username: username.trim(),
           time_slots: Array.from(slotsToRemove),
-          mode: 'remove'
+          mode: 'remove',
+          any_week: hideDateNumbers,
         })
       } catch (error) {
         console.error('Error clearing availability:', error)
-        alert('Failed to clear availability from database')
+        if (!handleCalendarTypeConflict(error)) alert('Failed to clear availability from database')
       }
     }
   }
@@ -3541,7 +3673,11 @@ export default function CalendarPage() {
     setIsExporting(true)
     const meetingsToExport = confirmedMeetings.filter((_, i) => selectedMeetingsForExport.has(i))
     let totalCreated = 0
+    let alreadyExported = 0
     const errors: string[] = []
+    if (checkedDiscordSources.length > 0 && !hasDiscordMeetingExportTargets) {
+      errors.push('Discord: Only calendar editors can publish its meetings to Discord.')
+    }
     const errorMessage = (error: unknown): string => {
       const responseMessage = (error as { response?: { data?: { error?: unknown } } })?.response?.data?.error
       return typeof responseMessage === 'string' ? responseMessage
@@ -3624,18 +3760,55 @@ export default function CalendarPage() {
         }
       }
 
+      if (hasDiscordMeetingExportTargets) {
+        for (const source of checkedDiscordSources) {
+          for (const meeting of meetingsToExport) {
+            if (!meeting.id || !source.discord_guild_id) {
+              errors.push(`${source.display_name}: ${!meeting.id ? 'Save the selected meeting before exporting to Discord.' : 'Server connection information is missing. Refresh calendar sources.'}`)
+              continue
+            }
+            const channel = discordChannelFromLink(meeting.meetingLink)
+            try {
+              const { data } = await apiClient.post<{ alreadyExported: boolean }>('/api/discord/events/export', {
+                eventId: meeting.id,
+                kind: 'meeting',
+                guildId: source.discord_guild_id,
+                channelId: channel?.guildId === source.discord_guild_id ? channel.channelId : undefined,
+                singleOccurrence: Boolean(meeting.recurrenceRule && meeting.recurrenceRule.type !== 'none'),
+              })
+              if (data.alreadyExported) alreadyExported += 1
+              else totalCreated += 1
+            } catch (error) {
+              console.error('Discord meeting export failed:', error)
+              errors.push(`${source.display_name} (${meeting.title || 'Meeting'}): ${discordError(error)}`)
+            }
+          }
+        }
+      }
+
       if (errors.length === 0) {
         completedGoogleExportsRef.current.clear()
         setSelectedMeetingsForExport(new Set())
-        showToast(`Successfully exported ${totalCreated} event(s) to selected calendars.`, 'success')
+        showToast(`Successfully exported ${totalCreated} event(s) to selected calendars.${alreadyExported ? ` ${alreadyExported} Discord event(s) already exported.` : ''}`, 'success')
       } else {
-        showToast(`Exported ${totalCreated} event(s). Some exports failed:\n${errors.join('\n')}`, 'error')
+        showToast(`Exported ${totalCreated} event(s).${alreadyExported ? ` ${alreadyExported} Discord event(s) already exported.` : ''} Some exports failed:\n${errors.join('\n')}`, 'error')
       }
+
       if (activeSecretSwarmModeIds.length > 0 && totalCreated > 0) {
         await fetchTimeManagementSources()
       }
     } finally {
       setIsExporting(false)
+    }
+  }
+
+  const requestMeetingExport = () => {
+    if (hasDiscordMeetingExportTargets && confirmedMeetings.some((meeting, index) =>
+      selectedMeetingsForExport.has(index) && meeting.recurrenceRule && meeting.recurrenceRule.type !== 'none'
+    )) {
+      setConfirmDiscordOccurrences(true)
+    } else {
+      void handleExportSelectedMeetings()
     }
   }
 
@@ -4223,6 +4396,8 @@ export default function CalendarPage() {
   const handleSaveSettings = async () => {
     if (!roomHash) return
     const isConvertingWeeklyAvailability = Boolean(originalSettingsBackup?.hideDateNumbers && !hideDateNumbers)
+    // Dates -> Any Week also converts participant availability on the server.
+    const isTypeChange = Boolean(originalSettingsBackup) && originalSettingsBackup?.hideDateNumbers !== hideDateNumbers
     const archived = hideDateNumbers && isCalendarArchivedSetting
     setIsSavingSettings(true)
     try {
@@ -4246,7 +4421,7 @@ export default function CalendarPage() {
         config,
         visibility: calendarVisibility
       })
-      if (isConvertingWeeklyAvailability) {
+      if (isConvertingWeeklyAvailability || isTypeChange) {
         const responseData: unknown = response.data
         const convertedAvailability = isRecord(responseData) ? responseData.convertedAvailability : undefined
         if (!isConvertedAvailabilityList(convertedAvailability)) {
@@ -4267,13 +4442,22 @@ export default function CalendarPage() {
         setHideDateNumbers(true)
       }
       console.error('Error saving calendar settings:', error)
-      alert('Failed to save settings. Please try again.')
+      const response = (error as { response?: { status?: number; data?: { message?: string } } }).response
+      if (response?.status === 409) {
+        // Someone else changed the calendar type or settings first: show the saved state.
+        showToast(response.data?.message || 'This calendar changed while you were editing. It has been reloaded.', 'error')
+        void refreshCalendarTypeRef.current?.()
+      } else {
+        alert('Failed to save settings. Please try again.')
+      }
     } finally {
       setIsSavingSettings(false)
     }
   }
 
   const handleCreateCalendar = async () => {
+    approvedCalendarHandoffRef.current = false
+    setAiCalendarReadyForReview(false)
     if (!eventName.trim()) {
       alert('Please enter a calendar name')
       return
@@ -4290,6 +4474,7 @@ export default function CalendarPage() {
         startHour,
         endHour,
         skippedDays: Array.from(skippedDays),
+        hideDateNumbers,
         selectedTimezone
       }
       localStorage.setItem('pendingCalendarData', JSON.stringify(pendingCalendar))
@@ -5507,6 +5692,18 @@ export default function CalendarPage() {
 
       {/* Invite  — Account Required Modal */}
       <ConfirmDialog
+        open={confirmDiscordOccurrences}
+        title="Export recurring meetings to Discord?"
+        message="Discord will receive only each selected meeting's saved occurrence, not its recurring series. Other selected calendars receive their normal exports."
+        intent="primary"
+        confirmText="Export saved occurrences"
+        onConfirm={() => {
+          setConfirmDiscordOccurrences(false)
+          void handleExportSelectedMeetings()
+        }}
+        onCancel={() => setConfirmDiscordOccurrences(false)}
+      />
+      <ConfirmDialog
         open={showClearReusableLinksConfirm}
         title="Remove reusable meeting links?"
         message="Remove all meeting links currently shown in the reuse list from every meeting that uses them in this Coordination Calendar?\n\nThis will clear those links from existing meeting items and rebuild the reuse list afterward."
@@ -5832,14 +6029,21 @@ export default function CalendarPage() {
                 <label className="block text-sm font-medium text-foreground invisible">
                   &nbsp;
                 </label>
-                <Button
-                  intent="primary"
-                  onClick={handleCreateCalendar}
-                  disabled={!eventName.trim() || !customStartDate || !customEndDate}
-                  className="w-full sm:w-auto"
-                >
-                  Create Coordination Calendar
-                </Button>
+                <div className={aiCalendarReadyForReview && eventName.trim() && eventName !== DEFAULT_EVENT_NAME && customStartDate && customEndDate
+                  ? 'rounded-md ring-2 ring-feature-ai animate-pulse motion-reduce:animate-none'
+                  : undefined}>
+                  <Button
+                    intent="primary"
+                    onClick={handleCreateCalendar}
+                    disabled={!eventName.trim() || !customStartDate || !customEndDate}
+                    className="w-full sm:w-auto"
+                  >
+                    Create Coordination Calendar
+                  </Button>
+                </div>
+                {aiCalendarReadyForReview && eventName.trim() && eventName !== DEFAULT_EVENT_NAME && customStartDate && customEndDate && (
+                  <p className="text-xs text-feature-ai" role="status">Review the calendar details, then create it when ready.</p>
+                )}
                 
                 {/* Traveler expiry notice */}
                 {isTraveler && (
@@ -6325,18 +6529,21 @@ export default function CalendarPage() {
               />
               {showConfirmedMeetings && (
                 <div id="calendar-confirmed-meetings-panel" className="p-3 border-t border-border">
-                  <div className="flex items-center justify-end mb-3">
+                  <div className="flex flex-wrap items-center justify-end gap-2 mb-3">
                     {hasMeetingExportTargets && selectedMeetingsForExport.size > 0 && (
                       <Button
                         size="compact"
                         icon={<ExternalLink className="w-3 h-3" />}
-                        onClick={() => { void handleExportSelectedMeetings() }}
+                        onClick={requestMeetingExport}
                         disabled={isExporting}
                       >
                         {isExporting ? 'Exporting...' : `Export ${selectedMeetingsForExport.size} to Calendar`}
                       </Button>
                     )}
                   </div>
+                  {isAuthenticated && checkedDiscordSources.length > 0 && !isCreator && !hasEditPermission && (
+                    <p className="mb-3 text-sm text-muted-foreground">Only calendar editors can publish its meetings to Discord.</p>
+                  )}
                   <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-6">
                     {getSortedMeetings().map((meeting, sortedIndex) => {
                       const [dateStr, timeStr] = meeting.cellId.split('_')
@@ -6520,7 +6727,6 @@ export default function CalendarPage() {
                         <div className="text-xs text-muted-foreground">
                           Duration: {meeting.duration} min
                         </div>
-
                         {meeting.recurrenceRule && meeting.recurrenceRule.type !== 'none' && (
                           <div className="flex items-center gap-1">
                             <Repeat2 className="w-3 h-3 text-muted-foreground shrink-0" />

@@ -1,0 +1,49 @@
+- dialog "Create Event":
+  - heading "Create Event" [level=2]
+  - paragraph: /\d+-\d+-\d+ \d+:\d+ - \d+-\d+-\d+ \d+:\d+ \(UTC\)/
+  - button "Cancel"
+  - button "Create"
+  - group:
+    - text: Calendar Mode
+    - combobox "Calendar Mode":
+      - option "Main"
+      - option "Work" [selected]
+    - paragraph: Choose where to create this event. This does not switch your active Time Management mode.
+    - button "Adjust selection time"
+    - text: Event title
+    - textbox "Event title":
+      - /placeholder: Type Title for Event
+      - text: Formatted planning meeting
+    - button "Recurrence Weekly" [expanded]
+    - button "None"
+    - button "Weekly" [pressed]
+    - button "Bi-wkly"
+    - button "Monthly"
+    - button "Month wk"
+    - button "Custom"
+    - text: Ends
+    - button "Never" [pressed]
+    - button "On date"
+    - 'button "After #"'
+    - button "When marked as completed"
+    - text: Location / meeting link
+    - textbox "Location / meeting link":
+      - /placeholder: Add a location or meeting link
+      - text: https://example.com/meet
+    - button "Guiding"
+    - button "B"
+    - button "I"
+    - button "H1"
+    - button "H2"
+    - button "H3"
+    - button "List"
+    - button "1."
+    - button "Checkbox"
+    - button "Collapse"
+    - button "Code"
+    - button "Link"
+    - button "Location" [pressed]
+    - textbox:
+      - paragraph:
+        - strong: Agenda
+    - switch "Publish to Events Calendar" [checked]

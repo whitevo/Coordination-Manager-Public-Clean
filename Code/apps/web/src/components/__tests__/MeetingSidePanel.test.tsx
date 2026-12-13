@@ -1,7 +1,8 @@
 import '@testing-library/jest-dom/vitest'
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import MeetingSidePanel from '../MeetingSidePanel'
+import { apiClient, dedupedGet } from '../../lib/api-client'
 
 vi.mock('../../lib/api-client', () => ({
   apiClient: {
@@ -10,6 +11,7 @@ vi.mock('../../lib/api-client', () => ({
     put: vi.fn(),
     delete: vi.fn(),
   },
+  dedupedGet: vi.fn(),
 }))
 
 vi.mock('../../contexts/AuthContext', () => ({
@@ -29,6 +31,48 @@ vi.mock('../LearnerHelpIcon', () => ({
 }))
 
 describe('MeetingSidePanel reuse controls', () => {
+  it('saves a selected Discord channel and adds its invite without overwriting later edits', async () => {
+    const guildId = '123456789012345678'
+    const channelId = '223456789012345678'
+    const guild = { id: guildId, name: 'Swarm', canCreate: true, channels: [{ id: channelId, name: 'Meeting room', type: 2, canCreate: true, canInvite: true }] }
+    vi.mocked(dedupedGet).mockImplementation((async (url: string) => {
+      if (url === '/api/discord/integration') return { data: { integration: { bot_verified: true, discord_username: 'member' } } }
+      if (url === '/api/discord/events/guilds') return { data: { guilds: [guild] } }
+      throw new Error(`Unexpected GET ${url}`)
+    }) as typeof dedupedGet)
+    vi.mocked(apiClient.get).mockImplementation((async (url: string) => {
+      if (url === '/api/calendar-sources') return { data: { sources: [] } }
+      if (url === '/api/discord/events/calendar-settings') return { data: { defaultDurationMinutes: 60 } }
+      return { data: { integration: null } }
+    }) as typeof apiClient.get)
+    let resolveInvite: (value: { data: { url: string } }) => void = () => {}
+    vi.mocked(apiClient.post).mockReturnValueOnce(new Promise(resolve => { resolveInvite = resolve }))
+    const onSave = vi.fn()
+    render(
+      <MeetingSidePanel
+        isOpen cellId="2099-06-10_10:00" title="Planning" duration={60}
+        recurrenceRule={{ type: 'none' }} meetingLink="" description="Agenda"
+        timeInterval={30} isEditing={false} isAuthenticated
+        existingTitles={[]} existingLinks={[]} existingDescriptions={[]}
+        onSave={onSave} onCancel={vi.fn()}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Discord' }))
+    await waitFor(() => expect(screen.getByLabelText('Discord server')).toHaveValue(guildId))
+    fireEvent.change(screen.getByLabelText('Voice or stage channel'), { target: { value: channelId } })
+    expect(screen.getByLabelText('Meeting Link')).toHaveValue(`https://discord.com/channels/${guildId}/${channelId}`)
+    expect(screen.getByText(/People outside the server/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Create and add 7-day invite' }))
+    fireEvent.change(screen.getByLabelText('Details'), { target: { value: 'Updated agenda' } })
+    await act(async () => resolveInvite({ data: { url: 'https://discord.gg/swarm' } }))
+    expect(screen.getByLabelText('Details')).toHaveValue('Updated agenda\n\nJoin the Discord server: https://discord.gg/swarm')
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Meeting' }))
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      meetingLink: `https://discord.com/channels/${guildId}/${channelId}`,
+      description: 'Updated agenda\n\nJoin the Discord server: https://discord.gg/swarm',
+    }))
+  })
+
   it('restores and updates cached details textarea height in session storage', () => {
     sessionStorage.setItem('cm-meeting-details-height', '260')
 

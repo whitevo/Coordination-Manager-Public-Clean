@@ -24,7 +24,7 @@ All TypeScript/React source code, database migrations/schema, package files,
 
 - [ ] Run local pre-merge security helper: `pnpm security:premerge`
   - Uses the local security gate subset and attempts to surface latest branch CodeQL run status
-- [ ] Run full gitleaks history scan: `gitleaks detect --source . --verbose`
+- [ ] Run full gitleaks history scan: `gitleaks detect --source . --verbose --redact`
   - Rotate any real secrets found before continuing
   - Add confirmed false-positives to `.gitleaks.toml` allowlist
   - Commit `.gitleaks-baseline.json` after first clean pass

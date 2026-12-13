@@ -121,7 +121,7 @@ export function discoveryBody(page: DiscoveryPage): string {
   const links = PUBLIC_PAGES.filter(item => item.path !== page.path)
     .map(item => `<li><a href="${item.path}">${escapeHtml(item.title)}</a></li>`).join('\n')
   const features = CAPABILITIES.map(item => `<li>${escapeHtml(item)}</li>`).join('\n')
-  return `<main aria-label="Public site overview">
+  return `<main data-discovery aria-label="Public site overview">
 <h1>${escapeHtml(page.title)}</h1>
 <p>${escapeHtml(page.description)}</p>
 ${page.path === '/' || page.path === '/docs/overview' ? `<h2>Capabilities</h2><ul>${features}</ul>` : ''}

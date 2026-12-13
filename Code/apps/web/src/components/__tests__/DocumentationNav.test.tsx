@@ -1,13 +1,19 @@
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
+import { AxiosHeaders, type AxiosResponse } from 'axios'
 import Layout from '../Layout'
 import { dedupedGet, getPersistedRateLimitWarn } from '../../lib/api-client'
+import { buildMailboxNotificationFlagKey, writeMailboxNotificationFlag } from '../../pages/mailbox-notifications'
 
 const { mockAccount } = vi.hoisted(() => ({
   mockAccount: { user: null as { id: string; roles: string[] } | null, isAuthenticated: false },
 }))
+
+function response(data: unknown): AxiosResponse {
+  return { data, status: 200, statusText: 'OK', headers: {}, config: { headers: new AxiosHeaders() } }
+}
 
 // Mock dependencies required by Layout
 vi.mock('../../contexts/AuthContext', () => ({
@@ -77,6 +83,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.mocked(dedupedGet).mockReset().mockResolvedValue(response({}))
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
@@ -100,8 +107,62 @@ describe('Documentation navigation in Assistance ribbon and QuickMenu', { timeou
     mockAccount.isAuthenticated = true
     mockAccount.user = { id: 'mailbox-user', roles: [] }
     render(<MemoryRouter initialEntries={['/mailbox']}><Layout /></MemoryRouter>)
-    await waitFor(() => expect(dedupedGet).toHaveBeenCalledWith('/api/mailbox/notifications/check'))
+    await waitFor(() => expect(dedupedGet).toHaveBeenCalledWith(
+      '/api/mailbox/notifications/check', { params: { since: expect.any(String) } }
+    ))
     expect(dedupedGet).not.toHaveBeenCalledWith('/api/mailbox/accounts')
+  })
+
+  it('clears the badge on visiting Mailbox and ignores a check started before the visit', async () => {
+    mockAccount.isAuthenticated = true
+    mockAccount.user = { id: 'mailbox-user', roles: [] }
+    const key = buildMailboxNotificationFlagKey('mailbox-user')
+    localStorage.setItem('mailbox:notification-visit:v1:mailbox-user', '2026-01-01T00:00:00.000Z')
+    writeMailboxNotificationFlag(key, true)
+    let finishCheck = () => {}
+    vi.mocked(dedupedGet).mockImplementation((url) =>
+      url === '/api/mailbox/notifications/check'
+        ? new Promise((resolve) => { finishCheck = () => resolve(response({ enabled: true, hasNew: true })) })
+        : Promise.resolve(response({}))
+    )
+    function Navigation() {
+      const navigate = useNavigate()
+      return <button onClick={() => navigate('/mailbox')}>Visit mailbox</button>
+    }
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes><Route element={<Layout />}><Route path="*" element={<Navigation />} /></Route></Routes>
+      </MemoryRouter>
+    )
+    await waitFor(() => expect(dedupedGet).toHaveBeenCalledWith(
+      '/api/mailbox/notifications/check', { params: { since: '2026-01-01T00:00:00.000Z' } }
+    ))
+    fireEvent.click(screen.getByRole('button', { name: 'Visit mailbox' }))
+    expect(localStorage.getItem(key)).toBeNull()
+    await act(async () => { finishCheck() })
+    expect(localStorage.getItem(key)).toBeNull()
+  })
+
+  it('shows a matching new-mail signal until Mailbox is visited', async () => {
+    mockAccount.isAuthenticated = true
+    mockAccount.user = { id: 'mailbox-user', roles: [] }
+    const key = buildMailboxNotificationFlagKey('mailbox-user')
+    localStorage.setItem('mailbox:notification-visit:v1:mailbox-user', '2026-01-01T00:00:00.000Z')
+    vi.mocked(dedupedGet).mockImplementation(async (url) =>
+      response(url === '/api/mailbox/notifications/check' ? { enabled: true, hasNew: true } : {})
+    )
+    function Navigation() {
+      const navigate = useNavigate()
+      return <button onClick={() => navigate('/mailbox')}>Visit mailbox</button>
+    }
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes><Route element={<Layout />}><Route path="*" element={<Navigation />} /></Route></Routes>
+      </MemoryRouter>
+    )
+    await waitFor(() => expect(localStorage.getItem(key)).toBe('1'))
+    fireEvent.click(screen.getByRole('button', { name: 'Visit mailbox' }))
+    expect(localStorage.getItem(key)).toBeNull()
   })
 
   it('uses the warning foreground on its icon and clears live warnings for admins too', () => {
@@ -178,7 +239,7 @@ describe('Documentation navigation in Assistance ribbon and QuickMenu', { timeou
     await waitFor(() => expect(JSON.parse(localStorage.getItem('cm-nav-quick-tools')!)).not.toContain('guardian'))
   })
 
-  it.each(['Platform Oversight', 'User List'])('pins %s only while admin block power is enabled', async (label) => {
+  it.each(['User List'])('pins %s only while admin block power is enabled', async (label) => {
     mockAccount.user = { id: 'admin-test', roles: ['admin'] }
     localStorage.setItem('adminPowers', JSON.stringify({ blockPower: true }))
     const key = label === 'User List' ? 'admin-users' : 'admin-oversight'
@@ -194,14 +255,18 @@ describe('Documentation navigation in Assistance ribbon and QuickMenu', { timeou
     expect(container.querySelectorAll(`a[title="${label}"][href="${href}"]`).length).toBeGreaterThan(0)
   })
 
-  it('does not display stored admin pins or pin controls to a non-admin', () => {
+  it('shows public Oversight pins but not User List controls to a non-admin', () => {
     localStorage.setItem('cm-nav-quick-tools', JSON.stringify(['admin-users', 'admin-oversight', 'guardian']))
     localStorage.setItem('adminPowers', JSON.stringify({ blockPower: true }))
     const { container } = render(<MemoryRouter><Layout /></MemoryRouter>)
-    expect(container.querySelectorAll('a[title="User List"], a[title="Platform Oversight"]')).toHaveLength(0)
+    expect(container.querySelectorAll('a[title="User List"]')).toHaveLength(0)
+    expect(container.querySelectorAll('a[title="Platform Oversight"]').length).toBeGreaterThan(0)
     fireEvent.mouseEnter(screen.getByRole('button', { name: 'Tools' }))
     expect(screen.queryByRole('button', { name: 'Remove User List quick button' })).not.toBeInTheDocument()
     expect(container.querySelectorAll('a[title="Discord Guardian"]').length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: 'Remove Platform Oversight quick button' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Open navigation menu' }))
+    expect(screen.getAllByRole('link', { name: /Platform Oversight/ }).length).toBeGreaterThan(0)
   })
 
   it('renders Documentation option in Assistance dropdown pointing to local docs in dev', () => {

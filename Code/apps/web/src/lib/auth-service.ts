@@ -2,6 +2,7 @@ import { setAuthPersistence, supabase } from './supabase'
 import { apiClient, clearInflightRequests } from './api-client'
 import { clearTimezoneStorage } from './use-timezones'
 import type { Session, User as SupabaseUser } from '@supabase/supabase-js'
+import { createDefaultThemePreferences } from './theme-types'
 import type { ThemePreferences } from './theme-types'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -80,6 +81,26 @@ export interface AuthUser {
   walletAddress?: string
   encryptedWalletBlob?: string
   themePreferences?: ThemePreferences | null
+}
+
+function defaultOversightPreference(user: AuthUser): AuthUser {
+  if (user.accountType === 'traveler') {
+    return user
+  }
+
+  const themePreferences = user.themePreferences ?? createDefaultThemePreferences()
+  const aiSettings = themePreferences.aiSettings
+  return {
+    ...user,
+    themePreferences: {
+      ...themePreferences,
+      aiSettings: {
+        preferredModel: aiSettings?.preferredModel ?? 'openai',
+        ...aiSettings,
+        sentimentToolEnabled: aiSettings?.sentimentToolEnabled ?? true,
+      },
+    },
+  }
 }
 
 /**
@@ -285,7 +306,7 @@ export async function fetchUserProfile(accessToken: string): Promise<AuthUser> {
       const response = await apiClient.get('/api/auth/me', {
         headers: { Authorization: `Bearer ${accessToken}` },
       })
-      return response.data.user as AuthUser
+      return defaultOversightPreference(response.data.user as AuthUser)
     } catch (error) {
       lastError = error
       const shouldRetry = attempt < MAX_ATTEMPTS && isTransientProfileError(error)
@@ -319,7 +340,7 @@ export function mapSupabaseUser(user: SupabaseUser): AuthUser {
   const accountType = (user.user_metadata?.account_type as AuthUser['accountType']) || 'google'
   const isTraveler = accountType === 'traveler'
   const isCardano = accountType === 'cardano'
-  return {
+  return defaultOversightPreference({
     id: user.id,
     email: user.email || '',
     displayName: user.user_metadata?.full_name || user.user_metadata?.name || user.user_metadata?.display_name || user.email || '',
@@ -328,5 +349,5 @@ export function mapSupabaseUser(user: SupabaseUser): AuthUser {
     accountType,
     travelerName: isTraveler ? (user.user_metadata?.display_name || undefined) : undefined,
     walletAddress: isCardano ? (user.user_metadata?.wallet_address || undefined) : undefined,
-  }
+  })
 }

@@ -1,7 +1,13 @@
 import { describe, it, expect } from 'vitest'
-import { ensureUTC, expandRecurringPublicEvents, getRecurringCellIdsInWeek, getRecurringEventStartsInRange, getUtcWeekRange, splitRecurringEventRule, type PublicEvent } from '../recurrence'
+import { ensureUTC, expandRecurringPublicEvents, getPublicEventShareId, getRecurringCellIdsInWeek, getRecurringEventStartsInRange, getUtcWeekRange, splitRecurringEventRule, type PublicEvent } from '../recurrence'
 
 describe('recurrence lib', () => {
+  it('keeps the same public series URL across generated occurrence IDs', () => {
+    expect(getPublicEventShareId({ id: 'old', share_id: 'series' })).toBe('series')
+    expect(getPublicEventShareId({ id: 'new', share_id: 'series' })).toBe('series')
+    expect(getPublicEventShareId({ id: 'coord_meeting__occ__2026-09-14T10:00:00Z' })).toBe('meeting')
+    expect(getPublicEventShareId({ id: 'single' })).toBe('single')
+  })
   it('normalizes conditional schedules without virtually expanding uncreated occurrences', () => {
     const event = {
       id: 'conditional', title: 'Conditional', start_time: '2026-10-05T09:00:00Z',
@@ -21,6 +27,14 @@ describe('recurrence lib', () => {
     }
     expect(getRecurringEventStartsInRange(event, new Date('2026-10-05'), new Date('2026-10-12'), { calendarDayCadence: true }))
       .toEqual(['2026-10-05T09:00:00.000Z'])
+  })
+  it('keeps daily UTC occurrences on their dates across daylight-saving transitions', () => {
+    const event = {
+      id: 'dst', title: 'DST', start_time: '2026-03-07T00:30:00Z', end_time: '2026-03-07T01:30:00Z',
+      recurrence_rule: { type: 'custom', unit: 'day', interval: 1 },
+    }
+    expect(getRecurringEventStartsInRange(event, new Date('2026-03-07T00:00:00Z'), new Date('2026-03-11T00:00:00Z'), { calendarDayCadence: true }))
+      .toEqual(['2026-03-07T00:30:00.000Z', '2026-03-08T00:30:00.000Z', '2026-03-09T00:30:00.000Z', '2026-03-10T00:30:00.000Z'])
   })
   it('still counts historical excluded occurrences toward a count limit', () => {
     const event = {

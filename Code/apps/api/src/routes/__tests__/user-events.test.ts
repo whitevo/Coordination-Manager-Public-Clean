@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 
+const { fetchDiscordEvents } = vi.hoisted(() => ({ fetchDiscordEvents: vi.fn() }))
+vi.mock('../../services/discord-calendar-source.js', () => ({ fetchDiscordCalendarEvents: fetchDiscordEvents }))
+
 const mockFrom = vi.fn()
 const mockSelect = vi.fn()
 const mockEq = vi.fn()
@@ -94,6 +97,16 @@ describe('GET /api/user-events', () => {
     return app
   }
 
+  it('hides disabled Discord source events without deleting them', async () => {
+    mockRange.mockResolvedValueOnce({ data: [{ id: 'discord-event', source_type: 'discord_events', source_id: 'source', recurrence_id: null }], error: null })
+    mockQueryResult.mockReturnValueOnce({ data: [{ id: 'source' }], error: null })
+      .mockReturnValueOnce({ data: [], error: null })
+    const response = await request(await recurrenceApp()).get('/api/user-events')
+    expect(response.status).toBe(200)
+    expect(response.body.events).toEqual([])
+    expect(mockDelete).not.toHaveBeenCalled()
+  })
+
   it('finds active series independently of the calendar window', async () => {
     mockLimit.mockResolvedValueOnce({ data: [{ id: 'outside-window' }], error: null })
     const response = await request(await recurrenceApp()).get('/api/user-events/conditional-recurrences')
@@ -140,6 +153,21 @@ describe('GET /api/user-events', () => {
     expect(response.status).toBe(400)
     expect(response.body.error).toContain('id must be a valid UUID')
     expect(mockFrom).not.toHaveBeenCalled()
+  })
+
+  it('saves the daily recurrence used by an approved AI time-item proposal', async () => {
+    const modeId = '30000000-0000-4000-8000-000000000001'
+    mockMaybeSingle.mockResolvedValueOnce({ data: { id: modeId }, error: null })
+    mockSingle.mockResolvedValueOnce({ data: { id: 'created', recurrence_id: null }, error: null })
+    const response = await request(await recurrenceApp()).post('/api/user-events').send({
+      title: 'chillout', source_id: modeId,
+      start_time: '2026-12-07T13:00:00.000Z', end_time: '2026-12-07T13:30:00.000Z',
+      recurrence_rule: { type: 'custom', unit: 'day', interval: 1 },
+    })
+    expect(response.status).toBe(201)
+    expect(mockInsert).toHaveBeenCalledWith(expect.objectContaining({
+      recurrence_rule: expect.objectContaining({ type: 'custom', unit: 'day', interval: 1 }),
+    }))
   })
 
   it('returns an existing owned event when an idempotent create is repeated', async () => {
@@ -589,6 +617,16 @@ describe('GET /api/user-events', () => {
       mockRange.mockResolvedValueOnce({ data: [], error: null })
     }
 
+    it('never reconciles or deletes cached Discord events after an incomplete provider read', async () => {
+      mockQueryResult.mockReturnValueOnce({ data: [], error: null })
+      mockSingle.mockResolvedValueOnce({ data: { id: 'discord-source', source_type: 'discord_events', is_active: true, discord_guild_id: '123456789012345678' }, error: null })
+      fetchDiscordEvents.mockRejectedValueOnce(new Error('Set a duration'))
+      const response = await sync({ source_type: 'discord_events', source_id: 'discord-source' })
+      expect(response.body.results).toEqual([expect.objectContaining({ sourceId: 'discord-source', error: 'Set a duration' })])
+      expect(mockDelete).not.toHaveBeenCalled()
+      expect(mockUpsert).not.toHaveBeenCalled()
+    })
+
     it('performs zero writes on repeated unchanged syncs with equivalent timestamp formats', async () => {
       for (let pass = 0; pass < 2; pass++) {
         prepareSync([meeting], [[existingEvent]])
@@ -795,6 +833,7 @@ describe('GET /api/user-events', () => {
             meeting_link: meetingLocation,
             start_time: '2026-10-02T09:00:00',
             end_time: '2026-10-02T10:00:00',
+            recurrence_rule: { type: 'weekly', endType: 'never' },
           }],
           error: null,
         })
@@ -810,6 +849,8 @@ describe('GET /api/user-events', () => {
       expect(response.body.events).toEqual([
         expect.objectContaining({
           id: 'coord_meeting-123',
+          share_id: 'meeting-123',
+          recurrence_rule: { type: 'weekly', endType: 'never' },
           network_source_key: expect.stringMatching(/^source_[0-9a-f]{64}$/),
           meeting_link: meetingLocation,
           location: meetingLocation,
@@ -817,4 +858,41 @@ describe('GET /api/user-events', () => {
       ])
     },
   )
+
+  it('publishes one next conditional occurrence with a stable series link and no private identity', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-13T12:00:00Z'))
+    try {
+      const latest = {
+        id: 'latest', user_id: 'owner', recurrence_id: 'series', series_id: null,
+        start_time: '2026-09-07T10:00:00Z', end_time: '2026-09-07T11:00:00Z',
+        title: 'Updated agenda', description: null, source_id: null, source_type: 'manual', is_public: true,
+        recurrence_rule: { type: 'weekly', endType: 'whenCompleted' },
+      }
+      mockQueryResult
+        .mockReturnValueOnce({ data: [], error: null })
+        .mockReturnValueOnce({ data: [{ ...latest, id: 'history' }, latest], error: null })
+        .mockReturnValueOnce({
+          data: [{
+            id: 'series', user_id: 'owner', status: 'active', anchor_start: latest.start_time,
+            latest_event_id: latest.id, recurrence_rule: latest.recurrence_rule,
+          }], error: null,
+        })
+        .mockReturnValueOnce({ data: [], error: null })
+      const response = await request(await recurrenceApp()).get('/api/user-events/public')
+      expect(response.status).toBe(200)
+      expect(response.body.events).toMatchObject([
+        { id: 'history', share_id: 'series', start_time: latest.start_time },
+        { id: 'latest', share_id: 'series', start_time: '2026-09-14T10:00:00.000Z', end_time: '2026-09-14T11:00:00.000Z' },
+      ])
+      for (const event of response.body.events) {
+        expect(event).not.toHaveProperty('user_id')
+        expect(event).not.toHaveProperty('recurrence_id')
+      }
+      expect(mockRpc).not.toHaveBeenCalled()
+      expect(mockInsert).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

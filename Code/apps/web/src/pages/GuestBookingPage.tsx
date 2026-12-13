@@ -3,13 +3,13 @@ import { useParams, Link } from 'react-router-dom'
 import { format, startOfWeek, addDays, addWeeks, subWeeks, isWithinInterval, isSameDay, parse, isValid } from 'date-fns'
 import { ChevronLeft, ChevronRight, Calendar, Check, X, Sparkles, PartyPopper, ArrowRight, Users, Clock, Sun, Moon, ExternalLink } from 'lucide-react'
 import { apiClient } from '../lib/api-client'
-import { isSafeUrl } from '../lib/calendar-utils'
+import { isSafeUrl, mapCellIdToWeek } from '../lib/calendar-utils'
 import { createTouchSelectGate } from '../lib/touch-select-gate'
 import { useAuth } from '../contexts/AuthContext'
 import { Button, IconButton } from '../components/ui'
 import TimezoneSelector from '../components/TimezoneSelector'
 import { useTimezones } from '../lib/use-timezones'
-import { convertUtcTimeToTimezoneOnDate, detectDstTransitions, findTimezone, getCurrentTimeInTimezone, getTimezoneAbbrOnDate, type DstTransition } from '../lib/timezone-data'
+import { convertUtcTimeToTimezoneOnDate, detectDstTransitions, detectLocalTimezone, findTimezone, getCurrentTimeInTimezone, getTimezoneAbbrOnDate, type DstTransition } from '../lib/timezone-data'
 
 type TimeInterval = 15 | 30 | 60
 
@@ -27,28 +27,26 @@ type TimeInterval = 15 | 30 | 60
  */
 export default function GuestBookingPage() {
   const { hash } = useParams<{ hash: string }>()
-  const { user, isAuthenticated, isLoading: authLoading } = useAuth()
+  const { user, isAuthenticated, isTraveler, isLoading: authLoading } = useAuth()
   const timezones = useTimezones(undefined, {
     initialState: { primary: 'UTC', additional: [] },
     persist: false,
   })
   const timezone = timezones.primary
+  const { setPrimary: setPrimaryTimezone } = timezones
+  const timezoneInitializedRef = useRef(false)
+  useEffect(() => {
+    if (authLoading || timezoneInitializedRef.current) return
+    timezoneInitializedRef.current = true
+    if (!isAuthenticated || isTraveler) {
+      setPrimaryTimezone(detectLocalTimezone())
+    }
+  }, [authLoading, isAuthenticated, isTraveler, setPrimaryTimezone])
   const [now, setNow] = useState(() => new Date())
   useEffect(() => {
     const interval = setInterval(() => setNow(new Date()), 1000)
     return () => clearInterval(interval)
   }, [])
-  const localSlotFormatter = useMemo(() => new Intl.DateTimeFormat('en-GB', {
-    timeZone: timezone,
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZoneName: 'shortOffset',
-  }), [timezone])
-
   // --- Theme ---
   const [isDark, setIsDark] = useState(() => {
     if (typeof window === 'undefined') return false
@@ -66,6 +64,16 @@ export default function GuestBookingPage() {
   // --- Flow state ---
   type Step = 'loading' | 'not-found' | 'name' | 'pick' | 'success'
   const [step, setStep] = useState<Step>('loading')
+  const [timezoneAttentionStarted, setTimezoneAttentionStarted] = useState(false)
+  const [timezoneHighlighted, setTimezoneHighlighted] = useState(true)
+  useEffect(() => {
+    if (step === 'pick') setTimezoneAttentionStarted(true)
+  }, [step])
+  useEffect(() => {
+    if (!timezoneAttentionStarted || !timezoneHighlighted) return
+    const timer = window.setTimeout(() => setTimezoneHighlighted(false), 15_000)
+    return () => window.clearTimeout(timer)
+  }, [timezoneAttentionStarted, timezoneHighlighted])
 
   // --- Calendar config ---
   const [eventName, setEventName] = useState('')
@@ -77,6 +85,15 @@ export default function GuestBookingPage() {
   const [endHour, setEndHour] = useState(24)
   const [skippedDays, setSkippedDays] = useState<Set<string>>(new Set())
   const [hideDateNumbers, setHideDateNumbers] = useState(false)
+  const localSlotFormatter = useMemo(() => new Intl.DateTimeFormat('en-GB', {
+    timeZone: timezone,
+    weekday: 'short',
+    ...(hideDateNumbers ? {} : { month: 'short', day: 'numeric' }),
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZoneName: 'shortOffset',
+  }), [timezone, hideDateNumbers])
   const [onboardingUrl, setOnboardingUrl] = useState('')
   const [participantCount, setParticipantCount] = useState(0)
   const [confirmedMeetingCount, setConfirmedMeetingCount] = useState(0)
@@ -93,6 +110,13 @@ export default function GuestBookingPage() {
   const [currentSelection, setCurrentSelection] = useState<Set<string>>(new Set())
   const [selectionOwner, setSelectionOwner] = useState('')
   const [savedSelections, setSavedSelections] = useState<Map<string, Set<string>>>(new Map())
+  const displayedSelections = useMemo(() => {
+    if (!hideDateNumbers) return savedSelections
+    return new Map(Array.from(savedSelections, ([name, slots]) => [
+      name,
+      new Set(Array.from(slots, slot => mapCellIdToWeek(slot, currentWeekStart))),
+    ]))
+  }, [currentWeekStart, hideDateNumbers, savedSelections])
   const [isDragging, setIsDragging] = useState(false)
   const [dragStart, setDragStart] = useState<string | null>(null)
   const [isRemoving, setIsRemoving] = useState(false)
@@ -155,7 +179,7 @@ export default function GuestBookingPage() {
           if (c.skippedDays) setSkippedDays(new Set(c.skippedDays))
           if (c.hideDateNumbers !== undefined) setHideDateNumbers(c.hideDateNumbers)
           if (c.onboardingUrl) setOnboardingUrl(c.onboardingUrl)
-          if (c.customStartDate) {
+          if (c.customStartDate && !c.hideDateNumbers) {
             const sd = parse(c.customStartDate, 'yyyy-MM-dd', new Date())
             const ed = c.customEndDate ? parse(c.customEndDate, 'yyyy-MM-dd', new Date()) : null
             if (isValid(sd)) {
@@ -226,11 +250,11 @@ export default function GuestBookingPage() {
     const name = (user.displayName || user.travelerName || user.email || '').trim()
     if (!name) return
     setUsername(name)
-    const existing = savedSelections.get(name)
+    const existing = displayedSelections.get(name)
     if (existing) setCurrentSelection(new Set(existing))
     setSelectionOwner(name)
     setStep('pick')
-  }, [step, authLoading, isAuthenticated, user, availabilityLoaded, savedSelections, isEditingName])
+  }, [step, authLoading, isAuthenticated, user, availabilityLoaded, displayedSelections, isEditingName])
 
   // ------------------------------------------------------------------
   // Grid helpers (minimal reimplementation)
@@ -253,6 +277,7 @@ export default function GuestBookingPage() {
     ? weekDays.filter(d => {
         const ds = format(d, 'yyyy-MM-dd')
         if (skippedDays.has(ds)) return false
+        if (hideDateNumbers) return true
         if (!customStartDate || !customEndDate) return true
         const sd = parse(customStartDate, 'yyyy-MM-dd', new Date())
         const ed = parse(customEndDate, 'yyyy-MM-dd', new Date())
@@ -283,6 +308,7 @@ export default function GuestBookingPage() {
   )
 
   const isDateInRange = (date: Date) => {
+    if (hideDateNumbers) return true
     if (!customStartDate || !customEndDate) return false
     const sd = parse(customStartDate, 'yyyy-MM-dd', new Date())
     const ed = parse(customEndDate, 'yyyy-MM-dd', new Date())
@@ -324,8 +350,10 @@ export default function GuestBookingPage() {
     let cur = startDate <= endDate ? new Date(startDate) : new Date(endDate)
     const last = startDate <= endDate ? endDate : startDate
     while (cur <= last) {
-      for (let i = minIdx; i <= maxIdx; i++) {
-        cells.add(getCellId(cur, allSlots[i]))
+      if (isDateInRange(cur) && !isDaySkipped(cur)) {
+        for (let i = minIdx; i <= maxIdx; i++) {
+          cells.add(getCellId(cur, allSlots[i]))
+        }
       }
       cur = addDays(cur, 1)
     }
@@ -334,7 +362,7 @@ export default function GuestBookingPage() {
 
   const getCellAvailability = (cellId: string): string[] => {
     const users: string[] = []
-    savedSelections.forEach((sel, u) => { if (sel.has(cellId)) users.push(u) })
+    displayedSelections.forEach((sel, u) => { if (sel.has(cellId)) users.push(u) })
     return users
   }
 
@@ -444,13 +472,23 @@ export default function GuestBookingPage() {
       await apiClient.post('/api/availability', {
         calendar_hash: hash,
         username: username.trim(),
-        time_slots: Array.from(currentSelection),
+        time_slots: hideDateNumbers && customStartDate
+          ? Array.from(new Set(Array.from(currentSelection, slot =>
+              mapCellIdToWeek(slot, parse(customStartDate, 'yyyy-MM-dd', new Date())))))
+          : Array.from(currentSelection),
+        any_week: hideDateNumbers,
       })
       // Trigger celebration
       launchConfetti()
       setStep('success')
-    } catch {
-      alert('Failed to save — please try again.')
+    } catch (error) {
+      const response = (error as { response?: { status?: number; data?: { error?: string } } }).response
+      if (response?.status === 409 && response.data?.error === 'CALENDAR_FORMAT_CHANGED') {
+        alert('The organiser just switched this calendar between Any Week and specific dates. The page will reload so you can mark your times again.')
+        window.location.reload()
+      } else {
+        alert('Failed to save — please try again.')
+      }
     } finally {
       setIsSaving(false)
     }
@@ -481,7 +519,7 @@ export default function GuestBookingPage() {
     // Only reload from saved data when the name changed -- otherwise keep any
     // in-progress picks the user made before pressing Back.
     if (name !== selectionOwner) {
-      setCurrentSelection(new Set(savedSelections.get(name) ?? []))
+      setCurrentSelection(new Set(displayedSelections.get(name) ?? []))
       setSelectionOwner(name)
     }
     setStep('pick')
@@ -744,10 +782,18 @@ export default function GuestBookingPage() {
       {/* Calendar content */}
       <div className="flex flex-col p-2 md:p-4 max-w-[1200px] mx-auto w-full overflow-hidden">
         <div className="mb-1">
-          <TimezoneSelector timezones={timezones} compact />
+          <TimezoneSelector
+            timezones={timezones}
+            compact
+            highlight={timezoneHighlighted}
+            onOpen={() => {
+              timezoneInitializedRef.current = true
+              setTimezoneHighlighted(false)
+            }}
+          />
         </div>
         {/* Week navigation */}
-        <div className="flex items-center justify-between mb-2">
+        {!hideDateNumbers && <div className="flex items-center justify-between mb-2">
           <IconButton
             label="Previous week"
             icon={<ChevronLeft />}
@@ -769,7 +815,12 @@ export default function GuestBookingPage() {
             }}
             disabled={isNextDisabled}
           />
-        </div>
+        </div>}
+        {hideDateNumbers && (
+          <p className="mb-2 text-center text-sm text-muted-foreground">
+            General weekly availability - not tied to a specific week
+          </p>
+        )}
 
         {/* Mobile day pager */}
         {isMobile && MOBILE_DAYS_COUNT < 7 && mobileEligibleDays.length > MOBILE_DAYS_COUNT && (
@@ -781,7 +832,9 @@ export default function GuestBookingPage() {
               disabled={mobileDayOffset === 0}
             />
             <span className="text-xs font-medium">
-              {format(visibleDays[0], 'EEE d')} – {format(visibleDays[visibleDays.length - 1], 'EEE d MMM')}
+              {hideDateNumbers
+                ? `${format(visibleDays[0], 'EEE')} - ${format(visibleDays[visibleDays.length - 1], 'EEE')}`
+                : `${format(visibleDays[0], 'EEE d')} – ${format(visibleDays[visibleDays.length - 1], 'EEE d MMM')}`}
             </span>
             <IconButton
               label="Next days"

@@ -15,6 +15,7 @@ import authRoutes from './routes/auth.js'
 import walletAuthRoutes from './routes/wallet-auth.js'
 import calendarSourcesRoutes from './routes/calendar-sources.js'
 import discordRoutes from './routes/discord.js'
+import discordEventRoutes from './routes/discord-events.js'
 import announcementsRoutes from './routes/announcements.js'
 import feedbackRoutes from './routes/feedback.js'
 import aiFeedbackRoutes from './routes/ai-feedback.js'
@@ -25,7 +26,7 @@ import googleSyncRoutes from './routes/google-sync.js'
 import eventFlagsRoutes from './routes/event-flags.js'
 import timeManagementRoutes from './routes/time-management.js'
 import calendarSubscriptionsRoutes from './routes/calendar-subscriptions.js'
-import adminRoutes from './routes/admin.js'
+import adminRoutes, { oversightRoutes } from './routes/admin.js'
 import lumaRoutes from './routes/luma.js'
 import zoomRoutes from './routes/zoom.js'
 import guardianRoutes from './routes/guardian.js'
@@ -39,10 +40,12 @@ import networkRelationsRoutes from './routes/network-relations.js'
 import mailboxRoutes from './routes/mailbox.js'
 import quickToolsRoutes from './routes/quick-tools.js'
 import setupRoutes from './routes/setup.js'
+import submissionsRoutes from './routes/submissions.js'
 import { sendEmail, decryptPassword, getPlatformSmtpConfig } from './services/email.js'
 import { supabaseAdmin, isSupabaseConfigured } from './supabaseClient.js'
 import { printSetupBanner } from './services/local-config.js'
 import { registerRateLimiters } from './config/rate-limiters.js'
+import { createCorsOptionsDelegate, parseOriginList } from './config/submission-cors.js'
 import { getRailwayNodeEnvWarning } from './config/runtime-env.js'
 import { collapseExternalServiceErrorMessage } from './middleware/validation.js'
 import { timingSafeEqual } from 'crypto'
@@ -88,23 +91,22 @@ const allowedOrigins = [
 
 console.log('CORS allowed origins:', allowedOrigins)
 
+// External sites that may POST /api/submissions (and its preflight) only.
+// Every other route keeps the global allowlist above.
+const submissionAllowedOrigins = parseOriginList(process.env.SUBMISSION_ALLOWED_ORIGINS)
+if (submissionAllowedOrigins.length > 0) {
+  console.log('CORS submission-only origins (POST /api/submissions):', submissionAllowedOrigins)
+}
+
 app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow requests with no origin (e.g., mobile apps, curl, health checks)
-      if (!origin) return callback(null, true)
-      if (allowedOrigins.some(allowed => origin === allowed)) {
-        return callback(null, true)
-      }
-      // Strip CR/LF from origin before logging to prevent log injection
-      const safeOrigin = origin.replace(/[\r\n]/g, '')
-      console.warn(`CORS blocked origin: ${safeOrigin}`)
-      callback(null, false)
-    },
-    credentials: true,
-    maxAge: 86400, // Cache preflight OPTIONS responses for 24 hours
-    exposedHeaders: ['X-RateLimit-Warn'], // Allow frontend to read soft-limit warning
-  })
+  cors(
+    createCorsOptionsDelegate({
+      allowedOrigins,
+      submissionAllowedOrigins,
+      // Origin is CR/LF-stripped by the delegate before logging to prevent log injection
+      onBlockedOrigin: (safeOrigin) => console.warn(`CORS blocked origin: ${safeOrigin}`),
+    })
+  )
 )
 
 // Helmet after CORS -- disable policies that conflict with cross-origin API usage
@@ -175,6 +177,8 @@ app.use((req, res, next) => {
 app.use('/api/ai-chat', express.json({ limit: '1mb' }))
 // Announcement schedules can include many targets with body overrides
 app.use('/api/announcements', express.json({ limit: '1mb' }))
+// External data submissions: payload is capped at 64 KB (DB CHECK); allow a little envelope overhead
+app.use('/api/submissions', express.json({ limit: '72kb' }))
 app.use(express.json({ limit: '12mb' }))
 app.use(express.urlencoded({ extended: false }))
 // Express 5 leaves req.body undefined when no parser matched; keep the Express 4 `{}` default
@@ -196,6 +200,7 @@ app.use('/api/auth', authRoutes)
 app.use('/api/auth/wallet', walletAuthRoutes)
 app.use('/api/calendars', calendarsRoutes)
 app.use('/api/calendar-sources', calendarSourcesRoutes)
+app.use('/api/discord/events', discordEventRoutes)
 app.use('/api/discord', discordRoutes)
 app.use('/api/announcements', announcementsRoutes)
 app.use('/api/feedback', feedbackRoutes)
@@ -210,6 +215,7 @@ app.use('/api/event-flags', eventFlagsRoutes)
 app.use('/api/time-management', timeManagementRoutes)
 app.use('/api/calendar-subscriptions', calendarSubscriptionsRoutes)
 app.use('/api/admin', adminRoutes)
+app.use('/api/oversight', oversightRoutes)
 app.use('/api/luma', lumaRoutes)
 app.use('/api/zoom', zoomRoutes)
 app.use('/api/guardian', guardianRoutes)
@@ -222,6 +228,7 @@ app.use('/api/verified-emails', verifiedEmailsRoutes)
 app.use('/api/network-relations', networkRelationsRoutes)
 app.use('/api/mailbox', mailboxRoutes)
 app.use('/api/quick-tools', quickToolsRoutes)
+app.use('/api/submissions', submissionsRoutes)
 
 // ─── Internal email endpoint (called by bot with BOT_API_SECRET) ──────────────
 app.post('/api/internal/send-email', async (req, res) => {

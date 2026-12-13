@@ -24,6 +24,7 @@ describe('Mailbox reply suggestion feedback', () => {
       user_prompt: 'Mailbox AI: Suggest reply\nThank them',
       ai_answer: 'Subject: Re: Meeting\n\nThank you for meeting with me.',
       sentiment_valence: 0.5, sentiment_trust: 0.5, feedback_text: 'Too formal',
+      source_path: '/mailbox', source_surface: 'mailbox_reply',
     })
     expect(screen.getByRole('status')).toHaveTextContent('Thank you')
     expect(screen.queryByRole('button', { name: 'Submit feedback' })).not.toBeInTheDocument()

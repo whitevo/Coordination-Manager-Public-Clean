@@ -7,6 +7,8 @@ import { optionalAuthMiddleware, AuthenticatedRequest, hasCalendarEditPermission
 import { scheduleArchiveSweep } from '../services/calendar-archive.js';
 import { getNotificationSettings, normalizeNotificationEmail, resolveOrganiser } from '../services/calendar-notifications.js';
 import { safeErrorMessage, sanitizeString, sanitizeUUID } from '../middleware/validation.js';
+import { ApplicationError } from '../middleware/error-handler.js';
+import { changeCalendarSlotFormat, getDatesRangeError, isAnyWeekConfig } from '../services/calendar-format.js';
 
 const router: RouterType = Router();
 
@@ -17,7 +19,6 @@ router.use(optionalAuthMiddleware);
 
 const CALENDAR_TITLE_MAX_LENGTH = 200;
 const CALENDAR_CONFIG_MAX_BYTES = 20 * 1024;
-const MAX_AVAILABILITY_CONVERSION_DAYS = 730;
 const CALENDAR_PERMISSION_MAX_ENTRIES = 100;
 const CALENDAR_PERMISSION_ENTRY_MAX_LENGTH = 320;
 const CALENDAR_VISIBILITIES = ['public', 'unlisted'] as const;
@@ -29,10 +30,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string');
 }
 
 function validateCalendarConfig(config: unknown): ValidationResult<Record<string, unknown>> {
@@ -47,43 +44,6 @@ function validateCalendarConfig(config: unknown): ValidationResult<Record<string
     return { ok: false, message: `config must be at most ${CALENDAR_CONFIG_MAX_BYTES} bytes` };
   }
   return { ok: true, value: config };
-}
-
-function parseCalendarDate(value: unknown): Date | null {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const date = new Date(`${value}T00:00:00.000Z`);
-  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) return null;
-  return date;
-}
-
-function expandWeeklyAvailability(
-  timeSlots: string[],
-  startDate: Date,
-  endDate: Date,
-): string[] {
-  const datesByWeekday: string[][] = Array.from({ length: 7 }, () => []);
-  const date = new Date(startDate);
-  while (date <= endDate) {
-    datesByWeekday[date.getUTCDay()].push(date.toISOString().slice(0, 10));
-    date.setUTCDate(date.getUTCDate() + 1);
-  }
-
-  const expandedSlots = new Set<string>();
-  for (const slot of timeSlots) {
-    const match = /^(\d{4}-\d{2}-\d{2})_((?:[01]\d|2[0-3]):[0-5]\d)$/.exec(slot);
-    const weeklyDate = match ? parseCalendarDate(match[1]) : null;
-    if (!match || !weeklyDate) {
-      expandedSlots.add(slot);
-      continue;
-    }
-
-    const time = match[2];
-    for (const matchingDate of datesByWeekday[weeklyDate.getUTCDay()]) {
-      expandedSlots.add(`${matchingDate}_${time}`);
-    }
-  }
-
-  return [...expandedSlots];
 }
 
 function validateCalendarVisibility(visibility: unknown): ValidationResult<'public' | 'unlisted'> {
@@ -760,64 +720,38 @@ router.patch('/:hash', async (req: AuthenticatedRequest, res: Response) => {
       }
     }
 
-    const shouldExpandWeeklyAvailability = config !== undefined
-      && currentConfig.hideDateNumbers === true
-      && config.hideDateNumbers === false;
-    let convertedAvailability: Array<{ username: string; time_slots: string[] }> | undefined;
+    const formatChanges = config !== undefined
+      && isAnyWeekConfig(currentConfig) !== isAnyWeekConfig(updatePayload.config);
 
-    if (shouldExpandWeeklyAvailability && config) {
-      const startDate = parseCalendarDate(config.customStartDate);
-      const endDate = parseCalendarDate(config.customEndDate);
-      const rangeDayCount = startDate && endDate
-        ? Math.floor((endDate.getTime() - startDate.getTime()) / 86_400_000) + 1
-        : 0;
-      if (
-        !startDate
-        || !endDate
-        || startDate > endDate
-        || rangeDayCount > MAX_AVAILABILITY_CONVERSION_DAYS
-      ) {
-        return validationError(res, `Switching from Any Week requires a valid date range of at most ${MAX_AVAILABILITY_CONVERSION_DAYS} days`);
+    if (formatChanges) {
+      // Both directions convert every participant's availability in the same
+      // transaction as the config change (see services/calendar-format.ts).
+      const nextConfig = updatePayload.config as Record<string, unknown>;
+      if (!isAnyWeekConfig(nextConfig)) {
+        const rangeError = getDatesRangeError(nextConfig);
+        if (rangeError) return validationError(res, rangeError);
       }
-
-      const { data: availabilityRows, error: availabilityError } = await supabaseAdmin
-        .from('availability')
-        .select('id, username, time_slots')
-        .eq('calendar_id', calendar.id)
-        .order('created_at', { ascending: true });
-
-      if (availabilityError) {
-        return res.status(400).json({ error: safeErrorMessage(availabilityError) });
+      const changes: Record<string, unknown> = {};
+      for (const key of ['title', 'visibility', 'archived_at', 'listing_expires_at'] as const) {
+        if (key in updatePayload) changes[key] = updatePayload[key];
       }
-
-      const convertedRows: Array<{ id: string; username: string; time_slots: string[] }> = [];
-      for (const row of availabilityRows || []) {
-        if (
-          !isPlainObject(row)
-          || typeof row.id !== 'string'
-          || typeof row.username !== 'string'
-          || !isStringArray(row.time_slots)
-        ) {
-          return res.status(500).json({ error: 'Calendar availability data is invalid' });
-        }
-        convertedRows.push({
-          id: row.id,
-          username: row.username,
-          time_slots: expandWeeklyAvailability(row.time_slots, startDate, endDate),
+      try {
+        const result = await changeCalendarSlotFormat({
+          calendarId: calendar.id,
+          expectedConfig: calendar.config ?? null,
+          config: nextConfig,
+          changes,
         });
-      }
-
-      convertedAvailability = convertedRows.map(({ username, time_slots }) => ({ username, time_slots }));
-      const updatedAt = new Date().toISOString();
-      // Keep the calendar in weekly mode until every participation row is readable in date mode.
-      for (const row of convertedRows) {
-        const { error } = await supabaseAdmin
-          .from('availability')
-          .update({ time_slots: row.time_slots, updated_at: updatedAt })
-          .eq('id', row.id);
-        if (error) {
-          return res.status(400).json({ error: safeErrorMessage(error) });
+        return res.json({ ...result.calendar, convertedAvailability: result.availability });
+      } catch (error) {
+        if (error instanceof ApplicationError) {
+          return res.status(error.statusCode).json({
+            error: error.code || 'CALENDAR_FORMAT_CHANGE_FAILED',
+            message: error.message,
+            statusCode: error.statusCode,
+          });
         }
+        throw error;
       }
     }
 
@@ -832,7 +766,7 @@ router.patch('/:hash', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(400).json({ error: safeErrorMessage(updateError) });
     }
 
-    res.json(convertedAvailability ? { ...updated, convertedAvailability } : updated);
+    res.json(updated);
   } catch {
     res.status(500).json({ error: 'An unexpected error occurred' });
   }

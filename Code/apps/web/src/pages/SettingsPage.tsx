@@ -5,6 +5,7 @@ import { useTheme } from '../contexts/ThemeContext'
 import { apiClient } from '../lib/api-client'
 import { signInWithGoogle } from '../lib/auth-service'
 import ThemeCreator from '../components/ThemeCreator'
+import { DiscordEventSettings } from '@/components/discord-event-settings'
 import QuickPinButton from '../components/QuickPinButton'
 import { Button, Dialog, Disclosure, IconButton, Switch, ToggleButton } from '../components/ui'
 import { 
@@ -368,6 +369,7 @@ export default function SettingsPage() {
 
   const [aiSettings, setAiSettings] = useState<AiSettings>({
     preferredModel: 'openai',
+    sentimentToolEnabled: !isTraveler,
     timeManagementAiAccess: DEFAULT_TIME_MANAGEMENT_AI_ACCESS,
   })
 
@@ -927,11 +929,17 @@ export default function SettingsPage() {
       setAiSettings(prev => ({
         ...prev,
         ...savedAiSettings,
+        sentimentToolEnabled: savedAiSettings.sentimentToolEnabled ?? !isTraveler,
         timeManagementAiAccess: normalizeTimeManagementAiAccess(savedAiSettings.timeManagementAiAccess),
+      }))
+    } else {
+      setAiSettings(prev => ({
+        ...prev,
+        sentimentToolEnabled: !isTraveler,
       }))
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id])
+  }, [user?.id, isTraveler])
 
   // ─── Load privacy settings & notification preferences from DB ──
   useEffect(() => {
@@ -1933,18 +1941,15 @@ export default function SettingsPage() {
               {isAuthenticated && !isTraveler && (
                 <Switch
                   checked={Boolean(aiSettings.sentimentToolEnabled)}
-                  onCheckedChange={() => {
-                    const newVal = !aiSettings.sentimentToolEnabled
-                    const next = { ...aiSettings, sentimentToolEnabled: newVal }
-                    setAiSettings(next)
-                    saveProfileNow({ ai: next })
-                  }}
+                  onCheckedChange={(enabled) => { void updateAiSettings({ sentimentToolEnabled: enabled }) }}
                   label="Oversight role"
                   title={aiSettings.sentimentToolEnabled ? 'Disable Oversight role' : 'Enable Oversight role'}
                 />
               )}
             </div>
             <p className="text-xs text-muted-foreground">
+              Enabled by default for non-traveler accounts. Turn it off to hide the extra AI tools and system prompt transparency.
+              {' '}
               Oversight members have access to expanded sentiment analysis tools on AI chat responses 
               and full system prompt transparency -- every AI request shows the complete prompt sent to the model.
               They can provide detailed feedback with a 2D sentiment grid to help improve the platform experience.
@@ -2436,8 +2441,12 @@ export default function SettingsPage() {
       <div id="settings-connections">
         <h2 className="text-xl font-semibold mb-1">Network Connections</h2>
         <p className="text-sm text-muted-foreground mb-6">
-          Manage your connected Google Calendar accounts and public calendar URLs.
+          Manage your connected Google Calendar accounts, public calendar URLs, and Discord event access.
         </p>
+      </div>
+
+      <div id="settings-discord-events" className="mb-6">
+        <DiscordEventSettings />
       </div>
 
       {/* ─── Connected Google Calendars ──────────────────────── */}
@@ -3346,7 +3355,8 @@ export default function SettingsPage() {
       <div id="settings-time-management-ai-access" className="pt-6 border-t border-border">
         <h3 className="text-lg font-medium mb-2">Time Management AI Access</h3>
         <p className="text-sm text-muted-foreground mb-4">
-          Choose what Time Management data the AI Assistant can inspect when you ask it to search or summarize your schedule.
+          Choose what Time Management data the AI Assistant can inspect when you ask it to search or summarize your schedule,
+          and whether it may propose new time items that are only created after your approval.
           These permissions are off by default.
         </p>
 

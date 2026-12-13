@@ -49,6 +49,9 @@ import {
 } from '../services/mailbox-automation.js'
 import { assessMessage } from '../services/mailbox-assessment.js'
 import { generateDraftReply } from '../services/mailbox-draft.js'
+import { parseMailboxTimeItemSettings, type MailboxTimeItemSettings } from '../services/mailbox-time-item-settings.js'
+import { ValidationError } from '../middleware/error-handler.js'
+import { createMailTimeItem, listMailTimeItemActions } from '../services/mailbox-time-items.js'
 import { checkAndRecordAiUsageForUserId } from '../services/ai-usage.js'
 import { ensureDefaultMailboxAutomationSetup } from '../services/mailbox-default-rules.js'
 import {
@@ -156,6 +159,7 @@ interface MailboxTagRecord {
   label: string
   color: string
   sort_order: number
+  time_item: MailboxTimeItemSettings
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/
@@ -210,9 +214,9 @@ function logOAuthCallbackIssue(
   })
 }
 
-function getMailboxSuccessRedirect(): string {
+function getMailboxSuccessRedirect(reconnected = false): string {
   const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173'
-  return `${frontendUrl}/mailbox?oauth_success=true`
+  return `${frontendUrl}/mailbox?oauth_success=true${reconnected ? '&oauth_reconnected=true' : ''}`
 }
 
 function getMailboxErrorRedirect(errorMessage: string): string {
@@ -367,6 +371,18 @@ function normalizeMailboxTagRecord(input: unknown): MailboxTagRecord | null {
     label,
     color: normalizeMailboxTagColor(candidate.color),
     sort_order: sortOrder,
+    time_item: parseMailboxTimeItemSettings(candidate.time_item),
+  }
+}
+
+async function validateMailboxTimeItemCategories(userId: string, settings: MailboxTimeItemSettings): Promise<void> {
+  if (!settings.enabled || settings.category_ids.length === 0) return
+  const { data: categories, error } = await supabaseAdmin
+    .from('time_management_categories').select('id').eq('user_id', userId)
+    .in('id', settings.category_ids)
+  if (error) throw error
+  if (categories?.length !== settings.category_ids.length) {
+    throw new ValidationError('Time Item categories contain invalid or unauthorized ids')
   }
 }
 
@@ -1476,14 +1492,29 @@ router.get('/oauth/:provider/auth-url', async (req: AuthenticatedRequest, res: R
     const provider = parseOAuthProvider(req.params.provider)
     if (!provider) return res.status(400).json({ error: 'provider must be gmail or outlook' })
 
-    const identityGroup = sanitizeString(req.query.identity_group, 40) || 'personal'
+    let identityGroup = sanitizeString(req.query.identity_group, 40) || 'personal'
+    let reconnectAccountId: string | undefined
+    if (req.query.account_id !== undefined) {
+      reconnectAccountId = sanitizeUUID(req.query.account_id) || undefined
+      if (!reconnectAccountId) return res.status(400).json({ error: 'Invalid mailbox account id' })
+      const { data: account, error } = await supabaseAdmin.from('mail_accounts')
+        .select('id, identity_group')
+        .eq('id', reconnectAccountId)
+        .eq('user_id', req.userId!)
+        .eq('provider', provider)
+        .maybeSingle()
+      if (error) throw error
+      if (!account) return res.status(404).json({ error: 'Mailbox account not found' })
+      identityGroup = account.identity_group
+    }
     const redirectUri = buildMailboxOAuthRedirectUri(provider, req)
     const { state, browserToken } = await createMailboxOAuthTransaction({
       userId: req.userId!,
       provider,
       identityGroup,
+      ...(reconnectAccountId ? { reconnectAccountId } : {}),
     })
-    const authUrl = buildMailboxOAuthAuthUrl(provider, redirectUri, state)
+    const authUrl = buildMailboxOAuthAuthUrl(provider, redirectUri, state, Boolean(reconnectAccountId))
 
     res.cookie(mailboxOAuthCookieName(provider), browserToken, {
       httpOnly: true,
@@ -1569,6 +1600,12 @@ async function handleOAuthCallback(
       .maybeSingle()
 
     if (lookupError) throw lookupError
+    if (state.reconnectAccountId && existing?.id !== state.reconnectAccountId) {
+      return res.redirect(getMailboxErrorRedirect('Choose the same email account you are reconnecting.'))
+    }
+    if (state.reconnectAccountId && !token.refreshToken) {
+      return res.redirect(getMailboxErrorRedirect('The email provider did not return a new refresh token. Please try reconnecting again.'))
+    }
 
     const nowIso = new Date().toISOString()
     const providerMetadata = {
@@ -1585,23 +1622,6 @@ async function handleOAuthCallback(
     let accountId: string
     if (existing?.id) {
       accountId = existing.id as string
-      const { error: updateError } = await supabaseAdmin
-        .from('mail_accounts')
-        .update({
-          display_name: identity.displayName,
-          identity_group: state.identityGroup,
-          status: 'connected',
-          disconnected_at: null,
-          sync_error: null,
-          sync_failure_count: 0,
-          sync_retry_after: null,
-          sync_error_kind: null,
-          provider_metadata: providerMetadata,
-          updated_at: nowIso,
-        })
-        .eq('id', existing.id)
-
-      if (updateError) throw updateError
     } else {
       const { data: insertedAccount, error: insertError } = await supabaseAdmin
         .from('mail_accounts')
@@ -1636,6 +1656,17 @@ async function handleOAuthCallback(
     const { error: refUpdateError } = await supabaseAdmin
       .from('mail_accounts')
       .update({
+        ...(existing?.id ? {
+          display_name: identity.displayName,
+          identity_group: state.identityGroup,
+          status: 'connected',
+          disconnected_at: null,
+          sync_error: null,
+          sync_failure_count: 0,
+          sync_retry_after: null,
+          sync_error_kind: null,
+          provider_metadata: providerMetadata,
+        } : {}),
         credentials_ref: credentialId,
         updated_at: nowIso,
       })
@@ -1663,7 +1694,7 @@ async function handleOAuthCallback(
       console.warn('[mailbox-oauth] default automation seeding failed:', safeErrorMessage(seedErr))
     }
 
-    return res.redirect(getMailboxSuccessRedirect())
+    return res.redirect(getMailboxSuccessRedirect(Boolean(state.reconnectAccountId)))
   } catch (err) {
     // safeErrorMessage() masks everything in production, so log the real cause here (server-side
     // only) and hand the user a reference they can quote when reporting the failure.
@@ -3381,6 +3412,71 @@ router.post('/messages/:id/draft-suggestion', async (req: AuthenticatedRequest, 
   }
 })
 
+router.get('/time-item-actions', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    res.json({ actions: await listMailTimeItemActions(req.userId!) })
+  } catch (err) {
+    res.status(500).json({ error: safeErrorMessage(err) })
+  }
+})
+
+router.post('/messages/:id/time-item-retry', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const messageId = sanitizeUUID(req.params.id)
+    const tagId = sanitizeUUID(req.body?.tag_id)
+    if (!messageId || !tagId) return res.status(400).json({ error: 'Valid message and tag ids are required' })
+    const action = await createMailTimeItem({ userId: req.userId!, messageId, tagId, retry: true })
+    if (!action) return res.status(404).json({ error: 'Time Item action not found' })
+    res.json({ action })
+  } catch (err) {
+    res.status(500).json({ error: safeErrorMessage(err) })
+  }
+})
+
+router.post('/messages/:id/time-item-description', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const messageId = sanitizeUUID(req.params.id)
+    const tagId = sanitizeUUID(req.body?.tag_id)
+    if (!messageId || !tagId) return res.status(400).json({ error: 'Valid message and tag ids are required' })
+    const accounts = await getUserAccounts(req.userId!)
+    const { data: message, error: lookupError } = await supabaseAdmin
+      .from('mail_messages')
+      .select('id, account_id, subject, body_text, provider_metadata')
+      .eq('id', messageId)
+      .in('account_id', accounts.map((account) => account.id))
+      .maybeSingle()
+    if (lookupError) throw lookupError
+    if (!message) return res.status(404).json({ error: 'Message not found' })
+    const { data: prefs, error: prefsError } = await supabaseAdmin
+      .from('mail_user_preferences').select('mailbox_tags').eq('user_id', req.userId!).maybeSingle()
+    if (prefsError) throw prefsError
+    const tag = normalizeMailboxTagList(prefs?.mailbox_tags).find((entry) => entry.id === tagId)
+    if (!tag || !extractUserTagIdsFromProviderMetadata(message.provider_metadata).includes(tagId)) {
+      return res.status(400).json({ error: 'This tag is not applied to the email' })
+    }
+    if (!tag.time_item.enabled || !tag.time_item.generate_description || !tag.time_item.prompt) {
+      return res.status(400).json({ error: 'AI Time Item descriptions are not enabled for this tag' })
+    }
+    if (!message.body_text?.trim()) {
+      return res.status(400).json({ error: 'This email has no stored text for generating a description' })
+    }
+    const usage = await checkAndRecordAiUsageForUserId(req.userId!, 'mailbox_draft')
+    if (!usage.allowed) return res.status(429).json({ error: `Today's mailbox AI draft limit (${usage.limit} per day) has been reached.` })
+    const generated = await generateDraftReply({
+      subject: message.subject, body: message.body_text, fromEmail: null, fromName: null,
+      toEmails: null, context: '', intent: tag.time_item.prompt, purpose: 'time-item-description',
+    })
+    if (!generated.available) {
+      await writeAuditEvent(req.userId!, 'user', 'ai_time_item_description', 'mail_message', messageId, 'failure', 'Description generation failed', message.account_id)
+      return res.status(502).json({ error: `Time Item description generation failed. ${generated.reasoning}` })
+    }
+    await writeAuditEvent(req.userId!, 'user', 'ai_time_item_description', 'mail_message', messageId, 'success', `tag:${tagId}`, message.account_id)
+    res.json({ description: generated.bodyText })
+  } catch (err) {
+    res.status(500).json({ error: safeErrorMessage(err) })
+  }
+})
+
 router.get('/drafts', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { data, error } = await supabaseAdmin
@@ -3774,6 +3870,14 @@ router.put('/preferences/notification-rules', async (req: AuthenticatedRequest, 
 // Mailbox page, and cheap when notifications are disabled or nothing changed since last check.
 router.get('/notifications/check', async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const visitSince = req.query.since
+    if (visitSince !== undefined && (
+      typeof visitSince !== 'string'
+      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(visitSince)
+      || !Number.isFinite(Date.parse(visitSince))
+    )) {
+      return res.status(400).json({ error: 'Invalid notification visit time' })
+    }
     const { data: prefsData, error: prefsError } = await supabaseAdmin
       .from('mail_user_preferences')
       .select('mailbox_notifications_enabled, mailbox_notification_rules, mailbox_notifications_last_checked_at')
@@ -3787,7 +3891,7 @@ router.get('/notifications/check', async (req: AuthenticatedRequest, res: Respon
     }
 
     const rules = normalizeMailboxNotificationRules(prefsRow.mailbox_notification_rules)
-    const sinceIso = typeof prefsRow.mailbox_notifications_last_checked_at === 'string'
+    const sinceIso = typeof visitSince === 'string' ? visitSince : typeof prefsRow.mailbox_notifications_last_checked_at === 'string'
       ? prefsRow.mailbox_notifications_last_checked_at
       : new Date(0).toISOString()
     const nowIso = new Date().toISOString()
@@ -3801,9 +3905,12 @@ router.get('/notifications/check', async (req: AuthenticatedRequest, res: Respon
 
     const accounts = (accountRows || []) as Array<Pick<MailAccountRow, 'id' | 'provider' | 'address' | 'status'>>
     if (accounts.length === 0) {
-      await supabaseAdmin
-        .from('mail_user_preferences')
-        .upsert({ user_id: req.userId, mailbox_notifications_last_checked_at: nowIso, updated_at: nowIso }, { onConflict: 'user_id' })
+      if (visitSince === undefined) {
+        const { error } = await supabaseAdmin
+          .from('mail_user_preferences')
+          .upsert({ user_id: req.userId, mailbox_notifications_last_checked_at: nowIso, updated_at: nowIso }, { onConflict: 'user_id' })
+        if (error) throw error
+      }
       return res.json({ enabled: true, hasNew: false })
     }
 
@@ -3812,16 +3919,7 @@ router.get('/notifications/check', async (req: AuthenticatedRequest, res: Respon
     }
 
     const accountById = new Map(accounts.map((account) => [account.id, account]))
-    const { data: candidateRows, error: messagesError } = await supabaseAdmin
-      .from('mail_messages')
-      .select(MAILBOX_NOTIFICATION_CANDIDATE_SELECT)
-      .in('account_id', accounts.map((account) => account.id))
-      .gt('updated_at', sinceIso)
-      .order('updated_at', { ascending: false })
-      .limit(200)
-    if (messagesError) throw messagesError
-
-    const hasNew = ((candidateRows || []) as unknown as MailboxNotificationCandidateRow[]).some((row) => {
+    const matchesRules = (row: MailboxNotificationCandidateRow) => {
       const account = accountById.get(row.account_id)
       if (!account) return false
       const providerMetadata = buildNotificationCandidateMetadata(row)
@@ -3836,11 +3934,34 @@ router.get('/notifications/check', async (req: AuthenticatedRequest, res: Respon
           || shouldInferSentFromSender(row.from_email, account.address),
         user_tag_ids: extractUserTagIdsFromProviderMetadata(providerMetadata),
       }, rules)
-    })
+    }
 
-    await supabaseAdmin
-      .from('mail_user_preferences')
-      .upsert({ user_id: req.userId, mailbox_notifications_last_checked_at: nowIso, updated_at: nowIso }, { onConflict: 'user_id' })
+    let hasNew = false
+    let offset = 0
+    while (true) {
+      let query = supabaseAdmin
+        .from('mail_messages')
+        .select(MAILBOX_NOTIFICATION_CANDIDATE_SELECT)
+        .in('account_id', accounts.map((account) => account.id))
+        .gt(visitSince === undefined ? 'updated_at' : 'received_at', sinceIso)
+        .order(visitSince === undefined ? 'updated_at' : 'received_at', { ascending: false })
+      if (visitSince !== undefined) query = query.order('id', { ascending: false })
+      const { data: candidateRows, error: messagesError } = visitSince === undefined
+        ? await query.limit(200)
+        : await query.range(offset, offset + 199)
+      if (messagesError) throw messagesError
+      const rows = (candidateRows || []) as unknown as MailboxNotificationCandidateRow[]
+      hasNew = rows.some(matchesRules)
+      if (hasNew || rows.length < 200 || visitSince === undefined) break
+      offset += rows.length
+    }
+
+    if (visitSince === undefined) {
+      const { error } = await supabaseAdmin
+        .from('mail_user_preferences')
+        .upsert({ user_id: req.userId, mailbox_notifications_last_checked_at: nowIso, updated_at: nowIso }, { onConflict: 'user_id' })
+      if (error) throw error
+    }
 
     res.json({ enabled: true, hasNew })
   } catch (err) {
@@ -4035,6 +4156,8 @@ router.get('/preferences/tags', async (req: AuthenticatedRequest, res: Response)
 
 router.post('/preferences/tags', async (req: AuthenticatedRequest, res: Response) => {
   try {
+    const timeItem = parseMailboxTimeItemSettings(req.body?.time_item)
+    await validateMailboxTimeItemCategories(req.userId!, timeItem)
     const label = sanitizeString(req.body?.label, 40)
     if (!label) {
       return res.status(400).json({ error: 'label is required (1-40 chars)' })
@@ -4061,6 +4184,7 @@ router.post('/preferences/tags', async (req: AuthenticatedRequest, res: Response
       label,
       color,
       sort_order: sortOrder,
+      time_item: timeItem,
     }
 
     const nextTags = normalizeMailboxTagList([...existingTags, nextTag])
@@ -4077,6 +4201,7 @@ router.post('/preferences/tags', async (req: AuthenticatedRequest, res: Response
 
     res.status(201).json({ tag: nextTag, tags: nextTags })
   } catch (err) {
+    if (err instanceof ValidationError) return res.status(400).json({ error: err.message })
     res.status(500).json({ error: safeErrorMessage(err) })
   }
 })
@@ -4114,6 +4239,8 @@ router.put('/preferences/tags/:tagId', async (req: AuthenticatedRequest, res: Re
     const nextSortOrder = req.body?.sort_order === undefined
       ? current.sort_order
       : parseIntegerInput(req.body.sort_order, current.sort_order, -10000, 10000)
+    const timeItem = req.body?.time_item === undefined ? current.time_item : parseMailboxTimeItemSettings(req.body.time_item)
+    if (req.body?.time_item !== undefined) await validateMailboxTimeItemCategories(req.userId!, timeItem)
 
     const nextTags = normalizeMailboxTagList(existingTags.map((tag) => (
       tag.id === tagId
@@ -4122,6 +4249,7 @@ router.put('/preferences/tags/:tagId', async (req: AuthenticatedRequest, res: Re
             label: nextLabel,
             color: nextColor,
             sort_order: nextSortOrder,
+            time_item: timeItem,
           }
         : tag
     )))
@@ -4141,6 +4269,7 @@ router.put('/preferences/tags/:tagId', async (req: AuthenticatedRequest, res: Re
 
     res.json({ tag: updatedTag, tags: nextTags })
   } catch (err) {
+    if (err instanceof ValidationError) return res.status(400).json({ error: err.message })
     res.status(500).json({ error: safeErrorMessage(err) })
   }
 })
@@ -4255,16 +4384,24 @@ router.post('/messages/:id/tags', async (req: AuthenticatedRequest, res: Respons
 
     if (updateError) throw updateError
 
+    const timeItemActions = []
     const previousTagIds = new Set(extractUserTagIdsFromProviderMetadata(message.provider_metadata))
     const nextTagIds = new Set(requestedTagIds)
     for (const tagId of nextTagIds) {
-      if (!previousTagIds.has(tagId)) await handleManualMailboxAction(req.userId!, message.account_id, messageId, 'add_tag', tagId)
+      if (!previousTagIds.has(tagId)) {
+        if (existingTags.find((tag) => tag.id === tagId)?.time_item.enabled) {
+          const action = await createMailTimeItem({ userId: req.userId!, messageId, tagId })
+          if (!action) throw new Error('Time Item creation was not queued. Apply database migration 054_mailbox_time_items.sql.')
+          timeItemActions.push(action)
+        }
+        await handleManualMailboxAction(req.userId!, message.account_id, messageId, 'add_tag', tagId)
+      }
     }
     for (const tagId of previousTagIds) {
       if (!nextTagIds.has(tagId)) await handleManualMailboxAction(req.userId!, message.account_id, messageId, 'remove_tag', tagId)
     }
 
-    res.json({ success: true, tag_ids: requestedTagIds })
+    res.json({ success: true, tag_ids: requestedTagIds, time_item_actions: timeItemActions })
   } catch (err) {
     res.status(500).json({ error: safeErrorMessage(err) })
   }
@@ -5678,6 +5815,7 @@ async function applyAutomationAction(
     const knownTags = normalizeMailboxTagList((prefs as Pick<MailUserPreferencesRow, 'mailbox_tags'> | null)?.mailbox_tags || [])
     if (!knownTags.some((tag) => tag.id === tagId)) throw new Error('Selected mailbox tag no longer exists')
 
+    const isNewTag = action === 'add_tag' && !message.user_tag_ids.includes(tagId)
     const nextTagIds = action === 'add_tag'
       ? Array.from(new Set([...message.user_tag_ids, tagId]))
       : message.user_tag_ids.filter((entry) => entry !== tagId)
@@ -5690,6 +5828,14 @@ async function applyAutomationAction(
     if (error) throw error
     metadataRef.current = nextMetadata
     message.user_tag_ids = nextTagIds
+    if (isNewTag && knownTags.find((tag) => tag.id === tagId)?.time_item.enabled) {
+      const result = await createMailTimeItem({ userId, messageId: message.id, tagId })
+      if (!result) throw new Error('Time Item creation was not queued. Apply database migration 054_mailbox_time_items.sql.')
+      if (result.status === 'failed') {
+        // The tag write succeeded. Its independent creation failure is durable and retriable.
+        console.warn('[MAILBOX-API] Tag applied but Time Item needs retry:', result.error?.replace(/[\r\n]/g, ' '))
+      }
+    }
     return
   }
 

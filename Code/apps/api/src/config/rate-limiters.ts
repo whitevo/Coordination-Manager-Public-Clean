@@ -139,6 +139,16 @@ export function registerRateLimiters({ app, skipLocalhost }: RegisterRateLimiter
   const limiterDefinitions: LimiterDefinition[] = [
     {
       windowMs: 15 * 60 * 1000,
+      max: 120,
+      message: { error: 'Too many oversight requests. Please wait before trying again.' },
+      mounts: [
+        { method: 'use', path: '/api/oversight' },
+        { method: 'get', path: '/api/admin/oversight/health-signals' },
+        { method: 'get', path: '/api/admin/oversight/interaction-timeseries' },
+      ],
+    },
+    {
+      windowMs: 15 * 60 * 1000,
       max: 8,
       message: { error: 'Too many event reports. Please wait before trying again.' },
       mounts: [{ method: 'post', path: '/api/event-flags' }],
@@ -184,6 +194,23 @@ export function registerRateLimiters({ app, skipLocalhost }: RegisterRateLimiter
       ],
     },
     {
+      // Public external data submissions (e.g. Swarm Archive timeline change sets). Each side-panel save
+      // or relation removal on the site is its own submission, so one editing session can send many.
+      windowMs: 60 * 60 * 1000,
+      max: 100,
+      message: { error: 'Too many submissions. Please wait an hour before submitting again.' },
+      mounts: [{ method: 'post', path: '/api/submissions' }],
+    },
+    {
+      windowMs: 15 * 60 * 1000,
+      max: 240,
+      message: { error: 'Too many submission review requests, please try again later.' },
+      mounts: [
+        { method: 'get', path: '/api/submissions' },
+        { method: 'get', path: '/api/submissions/facets' },
+      ],
+    },
+    {
       windowMs: 15 * 60 * 1000,
       max: 480,
       message: { error: 'Too many AI chat requests, please try again later.' },
@@ -218,6 +245,7 @@ export function registerRateLimiters({ app, skipLocalhost }: RegisterRateLimiter
       mounts: [
         { method: 'post', path: '/api/discord/channels' },
         { method: 'post', path: '/api/discord/refresh-guilds' },
+        { method: 'use', path: '/api/discord/events' },
       ],
     },
     {
@@ -278,7 +306,11 @@ export function registerRateLimiters({ app, skipLocalhost }: RegisterRateLimiter
       windowMs: 15 * 60 * 1000,
       max: 30,
       message: { error: 'Too many AI draft requests, please try again later.' },
-      mounts: [{ method: 'post', path: '/api/mailbox/messages/:id/draft-suggestion' }],
+      mounts: [
+        { method: 'post', path: '/api/mailbox/messages/:id/draft-suggestion' },
+        { method: 'post', path: '/api/mailbox/messages/:id/time-item-description' },
+        { method: 'post', path: '/api/mailbox/messages/:id/time-item-retry' },
+      ],
     },
   ]
 

@@ -51,4 +51,18 @@ describe('timezone persistence', () => {
     expect(localStorage.getItem(STORAGE_KEY)).toBe(preference)
     unmount()
   })
+
+  it('keeps a temporary draft timezone out of the saved primary preference', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ primary: 'Asia/Tokyo', additional: [] }))
+    const { result } = renderHook(() => useTimezones())
+    act(() => result.current.setPrimary('UTC', { persist: false }))
+    expect(result.current.primary).toBe('UTC')
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').primary).toBe('Asia/Tokyo')
+    act(() => result.current.addTimezone('Europe/London'))
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')).toEqual({
+      primary: 'Asia/Tokyo', additional: ['Europe/London'],
+    })
+    act(() => result.current.setPrimary('America/New_York'))
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').primary).toBe('America/New_York')
+  })
 })

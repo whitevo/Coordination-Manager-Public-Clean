@@ -21,9 +21,9 @@ const ANTHROPIC_MESSAGES = [
     account_id: ACCOUNT.id,
     account: ACCOUNT,
     thread_id: 'provider-thread-1',
-    subject: 'You\'re invited to join Ristik on Claude',
+    subject: 'You\'re invited to join Example Team on Claude',
     from_name: 'Anthropic',
-    from_email: 'no-reply@anthropic.com',
+    from_email: 'no-reply@example.com',
     to_emails: 'me@example.com',
     cc_emails: null,
     bcc_emails: null,
@@ -43,9 +43,9 @@ const ANTHROPIC_MESSAGES = [
     account_id: ACCOUNT.id,
     account: ACCOUNT,
     thread_id: 'provider-thread-2',
-    subject: 'Re: You\'re invited to join Ristik on Claude',
+    subject: 'Re: You\'re invited to join Example Team on Claude',
     from_name: 'Anthropic',
-    from_email: 'no-reply@anthropic.com',
+    from_email: 'no-reply@example.com',
     to_emails: 'me@example.com',
     cc_emails: null,
     bcc_emails: null,
@@ -81,7 +81,7 @@ async function mockThreadViewApi(page: Page) {
     sameEmailWithinSevenDays: false,
   }
 
-  await page.route('**/api/**', async (route) => {
+  await page.route(/^https?:\/\/[^/]+\/api\//, async (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname
     const method = route.request().method()
@@ -165,6 +165,48 @@ test.describe('Mailbox Thread View settings', () => {
         feedback_text: 'Clear and useful',
       })
       await expect(page.getByRole('textbox', { name: 'Message body' })).toHaveValue('My later private edits')
+    })
+  }
+
+  for (const width of [360, 1280]) {
+    test(`draft actions remain ordered and attachments work at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 })
+      await page.getByTestId('mailbox-message-row').first().click()
+      await page.getByRole('button', { name: 'Reply', exact: true }).click()
+      const panel = page.getByTestId('mailbox-draft-panel')
+      const attach = panel.getByRole('button', { name: 'Add attachments' })
+      const send = panel.getByRole('button', { name: 'Send', exact: true })
+      const save = panel.getByRole('button', { name: 'Save as Draft', exact: true })
+      const discard = panel.getByRole('button', { name: 'Discard', exact: true })
+      const actionRow = attach.locator('..')
+      await expect(actionRow.getByRole('button')).toHaveText(['Add attachments', 'Send', 'Save as Draft', 'Discard'])
+      expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+      for (const action of [attach, send, save, discard]) {
+        expect((await action.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+      }
+
+      if (width === 1280) {
+        const [attachBox, sendBox, saveBox, discardBox] = await Promise.all(
+          [attach, send, save, discard].map(action => action.boundingBox())
+        )
+        expect(attachBox).not.toBeNull()
+        expect(sendBox).not.toBeNull()
+        expect(saveBox).not.toBeNull()
+        expect(discardBox).not.toBeNull()
+        if (!attachBox || !sendBox || !saveBox || !discardBox) throw new Error('Draft action is not visible')
+        expect(attachBox.y).toBe(sendBox.y)
+        expect(sendBox.y).toBe(saveBox.y)
+        expect(saveBox.y).toBe(discardBox.y)
+        expect(sendBox.width).toBeCloseTo(saveBox.width, 0)
+      }
+
+      const chooserPromise = page.waitForEvent('filechooser')
+      await attach.click()
+      const chooser = await chooserPromise
+      await chooser.setFiles({ name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('Hello') })
+      await expect(panel.getByText('note.txt')).toBeVisible()
+      await panel.getByRole('button', { name: 'Remove note.txt' }).click()
+      await expect(panel.getByText('note.txt')).toHaveCount(0)
     })
   }
 

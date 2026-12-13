@@ -1,5 +1,35 @@
 import { describe, expect, it } from 'vitest'
-import { adjustTimeRangeEdge, getTimeRangeDaySegments, normaliseTimeRangeToWeek } from '../time-management-time-adjustment'
+import { adjustTimeRangeEdge, getDraggedTimeRange, getDragSelectionDay, getTimeRangeDaySegments, normaliseTimeRangeToWeek } from '../time-management-time-adjustment'
+
+describe('multi-day drag selection', () => {
+  const columns = [0, 1, 2, 3].map((dayIndex) => ({ dayIndex, left: dayIndex * 100, right: (dayIndex + 1) * 100 }))
+
+  it.each([
+    [1, 239, 1], [1, 240, 1], [1, 241, 2], [1, 341, 3],
+    [2, 161, 2], [2, 160, 2], [2, 159, 1], [2, 60, 1], [2, 59, 0],
+  ])('uses the 40%% directional threshold from day %i at x=%i', (anchor, x, expected) => {
+    expect(getDragSelectionDay(anchor, x, columns)).toBe(expected)
+  })
+
+  it('creates a continuous range in either direction and preserves its anchor on reversal', () => {
+    const anchor = { dayIndex: 1, startMinute: 600, endMinute: 630 }
+    expect(getDraggedTimeRange(anchor, 3, 300, 30))
+      .toEqual({ dayIndex: 1, startMinute: 600, endMinute: 3210 })
+    expect(getDraggedTimeRange(anchor, 0, 1200, 30))
+      .toEqual({ dayIndex: 0, startMinute: 1200, endMinute: 2070 })
+    expect(getDraggedTimeRange(anchor, 1, 540, 30))
+      .toEqual({ dayIndex: 1, startMinute: 540, endMinute: 630 })
+  })
+
+  it('preserves vertical overflow past midnight within the anchor day', () => {
+    expect(getDraggedTimeRange(
+      { dayIndex: 1, startMinute: 1410, endMinute: 1440 },
+      1,
+      1488,
+      30,
+    )).toEqual({ dayIndex: 1, startMinute: 1410, endMinute: 1500 })
+  })
+})
 
 describe('adjustTimeRangeEdge', () => {
   it.each([

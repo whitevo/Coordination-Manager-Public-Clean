@@ -118,6 +118,11 @@ describe('buildScanVariants', () => {
     const v = buildScanVariants('discord app .com / invite')
     expect(v.some(x => x.text === 'discordapp.com/invite')).toBe(true)
   })
+
+  it('does not canonicalise unrelated domains or backslash-separated prose', () => {
+    const v = buildScanVariants('example\u3002com\\invite\\abc')
+    expect(v.some(x => x.text === 'example.com/invite/abc')).toBe(false)
+  })
 })
 
 describe('isSameServerDiscordLink', () => {
@@ -162,6 +167,54 @@ describe('scanText', () => {
     )
     expect(m).not.toBeNull()
     expect(m!.matchedText).toMatch(/\(deobfuscated\)$/)
+  })
+
+  it('matches the reported fragmented invite and retains the original content and action policy', () => {
+    const text = '**Please use the designated channel for your inquiry.** :point_down: > **><ht > tp > > ://di > sco > rdapp\u3002 > com\\invite\\hQ82RUCQD>>**'
+    const rule = makeRule({
+      ...phishingRule,
+      actionTimeoutMember: true,
+    })
+    const match = scanText(text, [rule], 'direct')
+
+    expect(match?.rule).toBe(rule)
+    expect(match?.content).toBe(text)
+    expect(match?.sourceType).toBe('direct')
+    expect(match?.matchedText).toContain('discordapp.com/invite/hQ82RUCQD')
+    expect(match?.matchedText).toMatch(/\(deobfuscated\)$/)
+    expect(match && planActions(match.rule)).toEqual(['flag', 'delete', 'mute'])
+    expect(planActions(phishingRule)).toEqual(['flag', 'delete'])
+  })
+
+  it.each(['\u3002', '\uFF0E', '\uFF61'])('matches invite URLs with dot equivalent %s', dot => {
+    expect(scanText(`discordapp${dot}com/invite/abc`, [phishingRule], 'direct')).not.toBeNull()
+  })
+
+  it.each([
+    'discordapp.com\\invite\\abc',
+    'discordapp.com\\invite/abc',
+    'discordapp.com/invite\\abc',
+    'discordapp\u3002com\\invite\\abc',
+    'discord\uFF0Ecom\\invite\\abc',
+    'discord\uFF61gg\\abc',
+  ])('canonicalises invite paths for regex rules: %s', text => {
+    const rule = makeRule({ regex: /discord(?:app)?\.com\/invite\/[a-z0-9-]+|discord\.gg\/[a-z0-9-]+/i })
+    const match = scanText(text, [rule], 'direct')
+    expect(match).not.toBeNull()
+    expect(match?.matchedText).toMatch(/\(deobfuscated\)$/)
+  })
+
+  it.each(['direct', 'forward', 'embed'] as const)('normalises invites from %s sources', sourceType => {
+    const match = scanText('discordapp\u3002com\\invite\\abc', [phishingRule], sourceType)
+    expect(match?.sourceType).toBe(sourceType)
+  })
+
+  it.each([
+    'Please use the designated channel for your inquiry.',
+    'example\u3002com\\invite\\abc',
+    'discordapp\u3002com/channels/123/456',
+  ])('does not flag unrelated text as an invite: %s', text => {
+    expect(scanText(text, [phishingRule], 'direct')).toBeNull()
   })
 
   it('skips same-server discord channel links', () => {

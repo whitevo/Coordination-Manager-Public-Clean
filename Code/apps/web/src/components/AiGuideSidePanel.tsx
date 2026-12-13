@@ -5,7 +5,7 @@ import { useLocation, Link, useNavigate } from 'react-router-dom'
 import { X, Sparkles, Send, Loader2, Trash2, MessageSquare, CheckCircle, AlertTriangle, Info, Compass, Eye, ExternalLink } from 'lucide-react'
 import { apiClient } from '../lib/api-client'
 import { useAuth } from '../contexts/AuthContext'
-import { useAiAssistant } from '../contexts/AiAssistantContext'
+import { useAiAssistant, type AiAssistantCta } from '../contexts/AiAssistantContext'
 import type { AiModelId } from '../lib/theme-types'
 import { AI_MODEL_OPTIONS, AI_ROLE_OPTIONS, resolveAiRole } from '../lib/theme-types'
 import SentimentGrid from './SentimentGrid'
@@ -18,6 +18,17 @@ import { SHELL_LAYER_CLASS } from '../lib/overlay-layers'
 import { Button, Disclosure, IconButton } from './ui'
 import { AiUserMessage } from '@/components/ai-user-message'
 import { AI_MESSAGE_MAX_LENGTH, getAiMessageError } from '@/lib/ai-message'
+import { isReplayContextReady, isReplayPath } from '@/lib/ai-feedback-replay'
+import { findAiGuideElement, getAiGuideTargets, type AiGuideTarget } from '@/lib/ai-guide-targets'
+import {
+  announcePreferenceApplied,
+  applyPreferenceProposal,
+  requestPreferenceProposal,
+  shouldTryPreferenceAction,
+} from '@/lib/ai-preference-actions'
+import { setStoredPrimaryTimezone } from '@/lib/use-timezones'
+import { CALENDAR_HANDOFF_APPROVED_EVENT, calendarCreationProposal, extractCalendarHandoff, isCoordinationCalendarCreationRequest } from '@/lib/ai-calendar-handoff'
+import { renderAiMessageLinks } from '@/components/ai-message-links'
 
 // ── Types ───────────────────────────────────────────────────────────────────────
 
@@ -27,7 +38,67 @@ interface ChatMessage {
   timestamp: Date
   action?: string
   cta?: { label: string; to: string }
-  ctas?: Array<{ label: string; to: string; retryPrompt?: string }>
+  ctas?: AiAssistantCta[]
+  guidePath?: string
+}
+
+function GuideTargetButton({ target, active, onUnavailable, onClose }: {
+  target: AiGuideTarget
+  active: boolean
+  onUnavailable: (message: string) => void
+  onClose: () => void
+}) {
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const [phoneView, setPhoneView] = useState(() => window.innerWidth < 768)
+  const label = phoneView ? target.phoneLabel ?? target.label : target.label
+
+  useEffect(() => {
+    const updateViewport = () => setPhoneView(window.innerWidth < 768)
+    window.addEventListener('resize', updateViewport)
+    return () => window.removeEventListener('resize', updateViewport)
+  }, [])
+
+  useEffect(() => {
+    if (!active || (!hovered && !focused)) return
+    const element = findAiGuideElement(target.id)
+    if (!element) return
+    const classes = ['ring-2', 'ring-feature-ai', 'bg-feature-ai-subtle!']
+    const added = classes.filter(name => !element.classList.contains(name))
+    element.classList.add(...added)
+    return () => element.classList.remove(...added)
+  }, [active, hovered, focused, target.id])
+
+  const activate = () => {
+    const element = findAiGuideElement(target.id)
+    if (!element || (element instanceof HTMLButtonElement && element.disabled) || element.getAttribute('aria-disabled') === 'true') {
+      onUnavailable(`${label} is not available right now. Complete the earlier steps or return to the relevant page.`)
+      return
+    }
+    if (target.kind === 'control') {
+      element.click()
+    } else {
+      element.scrollIntoView?.({ block: 'center', behavior: 'auto' })
+      element.focus({ preventScroll: true })
+    }
+    if (window.innerWidth < 640) onClose()
+  }
+
+  return (
+    <span className={`inline-flex rounded-md ${hovered || focused ? 'bg-feature-ai-subtle ring-2 ring-feature-ai' : ''}`}>
+      <Button
+        emphasis="outline"
+        size="micro"
+        onClick={activate}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+      >
+        {label}
+      </Button>
+    </span>
+  )
 }
 
 const getActionLabel = (action?: string) => {
@@ -154,55 +225,17 @@ const DEFAULT_SUGGESTIONS = [
 const DEFAULT_PLACEHOLDER = 'Ask me anything...'
 const DEFAULT_DESCRIPTION = 'I can help with app features, coordination philosophy, meeting best practices, and more. Form auto-fill is available on the Distribute Messages page.'
 
-const LINK_PATTERN = /(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<]+))/g
-
-function renderLinks(text: string, keyPrefix: string) {
-  const parts: React.ReactNode[] = []
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  let linkIndex = 0
-
-  while ((match = LINK_PATTERN.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index))
-    }
-
-    const markdownLabel = match[2]
-    const url = match[3] ?? match[4]
-    if (url) {
-      const trailingPunctuation = url.match(/[.,!?;:]+$/)?.[0] ?? ''
-      const href = trailingPunctuation ? url.slice(0, -trailingPunctuation.length) : url
-      parts.push(
-        <a
-          key={`${keyPrefix}-link-${linkIndex}`}
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-primary underline underline-offset-2 hover:text-primary/80"
-        >
-          {markdownLabel ?? href}
-        </a>,
-      )
-      if (trailingPunctuation) parts.push(trailingPunctuation)
-      linkIndex += 1
-    }
-    lastIndex = LINK_PATTERN.lastIndex
-  }
-
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex))
-  }
-
-  return parts
-}
-
 export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSidePanelProps) {
-  const { user, isAuthenticated } = useAuth()
-  const { pageContext, assistantHost } = useAiAssistant()
+  const { user, isAuthenticated, refreshProfile } = useAuth()
+  const { pageContext, assistantHost, replay, setReplay } = useAiAssistant()
   const location = useLocation()
   const navigate = useNavigate()
   const [messages, setMessages] = useState<ChatMessage[]>(loadMessages)
   const [input, setInput] = useState('')
+  const [replayReady, setReplayReady] = useState(false)
+  const [calendarHandoffReady, setCalendarHandoffReady] = useState(false)
+  const [replayStart, setReplayStart] = useState<number | null>(null)
+  const [replayPath, setReplayPath] = useState<string | null>(null)
   const [sending, setSending] = useState(false)
   const [sendingLabel, setSendingLabel] = useState('Thinking...')
   const [error, setError] = useState('')
@@ -212,6 +245,7 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const autoSubmittedReplayRef = useRef<typeof replay>(null)
 
   // Resolve page-aware suggestions, placeholder, and description
   const pagePath = location.pathname
@@ -220,6 +254,7 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
   const activePlaceholder = pageContext?.placeholder ?? pageDefaults?.placeholder ?? DEFAULT_PLACEHOLDER
   const activeDescription = pageDefaults?.description ?? DEFAULT_DESCRIPTION
   const activePageName = pageContext?.pageName ?? null
+  const replayContextReady = location.pathname === replayPath && isReplayContextReady(location.pathname, activePageName)
   const activeRole = resolveAiRole(activePageName)
 
   // Oversight — determines system-prompt transparency + sentiment tools
@@ -242,7 +277,7 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
   // Lets a page post a written result (e.g. an automation run explanation) into the chat.
   useEffect(() => {
     const handler = (event: Event) => {
-      const detail = (event as CustomEvent<{ content?: string; action?: string; ctas?: Array<{ label: string; to: string; retryPrompt?: string }> }>).detail
+      const detail = (event as CustomEvent<{ content?: string; action?: string; ctas?: AiAssistantCta[] }>).detail
       const content = typeof detail?.content === 'string' ? detail.content.trim() : ''
       if (!content) return
       setMessages(prev => [...prev, {
@@ -262,6 +297,16 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
       setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 350)
     }
   }, [isOpen])
+
+  useEffect(() => {
+    if (!isOpen || !replay || replay.kind === 'approved-calendar-handoff' || replay.surface !== 'panel' || replay.path !== location.pathname || input || sending) return
+    setInput(replay.prompt)
+    setReplayStart(messages.length)
+    setReplayPath(replay.path)
+    setReplayReady(true)
+    setCalendarHandoffReady(replay.kind === 'calendar-handoff')
+    setReplay(null)
+  }, [isOpen, replay, location.pathname, input, sending, messages.length, setReplay])
 
   // Auto-grow the input textarea so text remains visible while typing.
   useEffect(() => {
@@ -310,8 +355,12 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
   }
 
   // Core send logic — accepts explicit text so suggestion buttons can bypass stale state
-  const doSend = useCallback(async (text: string) => {
+  const doSend = useCallback(async (text: string, freshConversation = false) => {
     if (!text.trim() || sending) return
+    if (!freshConversation && replayReady && !replayContextReady) {
+      setError('The page assistant is not ready. Wait for the page to load before sending the replay.')
+      return
+    }
     const messageError = getAiMessageError(text)
     if (messageError) {
       setError(messageError)
@@ -319,6 +368,10 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
     }
 
     setError('')
+    const historyMessages = freshConversation || replayReady ? [] : replayStart === null ? messages : messages.slice(replayStart)
+    if (freshConversation) setReplayStart(messages.length)
+    setReplayReady(false)
+    setCalendarHandoffReady(false)
     const userMessage: ChatMessage = { role: 'user', content: text, timestamp: new Date() }
     setMessages(prev => [...prev, userMessage])
     setInput('')
@@ -326,9 +379,41 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
     setSending(true)
 
     try {
+      // Supported settings changes (account timezone, current calendar type)
+      // get an approval-gated proposal on every page; anything else continues
+      // to the page's own assistant or the general chat below.
+      if (isAuthenticated && shouldTryPreferenceAction(text, location.pathname)) {
+        const preferenceReply = await requestPreferenceProposal({
+          message: text,
+          pathname: location.pathname,
+          preferredModel: user?.themePreferences?.aiSettings?.preferredModel || 'openai',
+        })
+        if (preferenceReply) {
+          setMessages(prev => [...prev, {
+            role: 'assistant',
+            content: preferenceReply.message,
+            timestamp: new Date(),
+            ctas: preferenceReply.ctas,
+            guidePath: location.pathname,
+          }])
+          if (typeof preferenceReply.remaining === 'number') setRemaining(preferenceReply.remaining)
+          if (typeof preferenceReply.limit === 'number') setLimit(preferenceReply.limit)
+          return
+        }
+      }
+
+      if (!pageContext?.onSubmit && isCoordinationCalendarCreationRequest(text)) {
+        const proposal = calendarCreationProposal(text)
+        setMessages(prev => [...prev, {
+          role: 'assistant', content: proposal.message, timestamp: new Date(),
+          ctas: proposal.ctas, guidePath: location.pathname,
+        }])
+        return
+      }
+
       // If a page has registered a custom handler, use it
       if (pageContext?.onSubmit) {
-        const history = messages
+        const history = historyMessages
           .filter((m): m is ChatMessage & { role: 'user' | 'assistant' } => m.role !== 'system')
           .map(m => ({ role: m.role, content: m.content }))
         let result = await pageContext.onSubmit(text, history)
@@ -376,13 +461,14 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
           action: firstApplied.length > 0 && (!result.action || result.action === 'none') ? 'Updated' : result.action,
           cta: result.cta,
           ctas: result.ctas,
+          guidePath: location.pathname,
         })
         setMessages(prev => [...prev, ...newMessages])
         if (typeof result.remaining === 'number') setRemaining(result.remaining)
         if (typeof result.limit === 'number') setLimit(result.limit)
       } else {
         // Default: general AI chat
-        const history = messages
+        const history = historyMessages
           .filter(m => m.role !== 'system')
           .map(m => ({ role: m.role, content: m.content }))
         const preferredModel: AiModelId = user?.themePreferences?.aiSettings?.preferredModel || 'openai'
@@ -391,6 +477,7 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
           message: text,
           history,
           preferredModel,
+          ...(location.pathname === '/coordinate-events' ? { guidePage: 'coordinate-events' } : {}),
         })
 
         // Insert a system-prompt bubble before the assistant reply (Oversight only)
@@ -402,10 +489,18 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
             timestamp: new Date(),
           })
         }
+        const handoff = extractCalendarHandoff(data.message)
         newMessages.push({
           role: 'assistant',
-          content: data.message,
+          content: handoff.message,
           timestamp: new Date(),
+          guidePath: location.pathname,
+          ctas: handoff.handoff
+            ? [
+                { label: 'Approve and prepare calendar', to: '/calendar', prefillPrompt: text, autoSubmitCalendarHandoff: true },
+                { label: 'Cancel', dismissProposal: true },
+              ]
+            : undefined,
         })
         setMessages(prev => [...prev, ...newMessages])
         if (typeof data.remaining === 'number') setRemaining(data.remaining)
@@ -442,18 +537,29 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
         ? 'Your session has expired. Please refresh the page and sign in again.'
         : responseData?.message || 'Failed to get a response. Please try again.'
       setError(errorMsg)
+      if (freshConversation) setInput(prev => prev || text)
     } finally {
       setSending(false)
       setTimeout(() => inputRef.current?.focus(), 100)
     }
-  }, [sending, messages, user, pageContext])
+  }, [sending, messages, user, pageContext, location.pathname, isAuthenticated, replayReady, replayContextReady, replayStart])
 
   const handleSend = useCallback(() => {
     doSend(input)
   }, [input, doSend])
 
   useEffect(() => {
-    if (!pageContext?.onSubmit || sending) return
+    if (!isOpen || !replay || replay.kind !== 'approved-calendar-handoff' || replay.surface !== 'panel'
+      || replay.path !== location.pathname || input || sending || pageContext?.pageName !== 'Calendar Assistant') return
+    if (autoSubmittedReplayRef.current === replay) return
+    autoSubmittedReplayRef.current = replay
+    setReplay(null)
+    window.dispatchEvent(new Event(CALENDAR_HANDOFF_APPROVED_EVENT))
+    void doSend(replay.prompt, true)
+  }, [isOpen, replay, location.pathname, input, sending, pageContext, setReplay, doSend])
+
+  useEffect(() => {
+    if (!pageContext?.onSubmit || sending || replay || replayReady || replayStart !== null) return
     const raw = sessionStorage.getItem(PENDING_RETRY_KEY)
     if (!raw) return
 
@@ -465,14 +571,72 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
     } catch {
       sessionStorage.removeItem(PENDING_RETRY_KEY)
     }
-  }, [doSend, location.pathname, pageContext, sending])
+  }, [doSend, location.pathname, pageContext, sending, replay, replayReady, replayStart])
 
-  const handleCtaClick = useCallback(async (cta: { to: string; retryPrompt?: string }) => {
+  const setMessageCtas = useCallback((messageIndex: number, ctas: AiAssistantCta[] | undefined) => {
+    setMessages(prev => prev.map((message, index) => (index === messageIndex ? { ...message, ctas } : message)))
+  }, [])
+
+  const handleCtaClick = useCallback(async (cta: AiAssistantCta, messageIndex: number) => {
+    if (cta.autoSubmitCalendarHandoff && sending) return
+    if (cta.dismissProposal) {
+      setMessageCtas(messageIndex, undefined)
+      setMessages(prev => [...prev, { role: 'assistant', content: 'Cancelled. Nothing was changed.', timestamp: new Date() }])
+      return
+    }
+    if (cta.applyProposal) {
+      if (sending) return
+      const originalCtas = messages[messageIndex]?.ctas
+      // Remove the buttons first so the same proposal cannot be approved twice.
+      setMessageCtas(messageIndex, undefined)
+      setSendingLabel('Applying change...')
+      setSending(true)
+      try {
+        const outcome = await applyPreferenceProposal(cta.applyProposal)
+        if (outcome.ok && outcome.applied) {
+          if (outcome.applied.type === 'set_timezone') {
+            setStoredPrimaryTimezone(outcome.applied.timezone)
+            try {
+              await refreshProfile()
+            } catch (refreshError) {
+              console.error('Profile refresh after AI timezone change failed:', refreshError)
+            }
+          }
+          announcePreferenceApplied(outcome.applied)
+        } else if (!outcome.ok && outcome.retryable) {
+          setMessageCtas(messageIndex, originalCtas)
+        }
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: outcome.message,
+          timestamp: new Date(),
+          action: outcome.ok ? 'Updated' : undefined,
+        }])
+      } finally {
+        setSending(false)
+      }
+      return
+    }
+    // A sendPrompt CTA posts a follow-up message (e.g. approving a proposed
+    // change) into this chat instead of navigating away.
+    if (cta.sendPrompt) {
+      void doSend(cta.sendPrompt)
+      return
+    }
+    if (!cta.to) return
     if (pageContext?.beforeNavigate) {
       try {
         const canNavigate = await pageContext.beforeNavigate()
-        if (!canNavigate) return
+        if (!canNavigate) {
+          if (cta.autoSubmitCalendarHandoff) setError('Could not save the open Time Management edit. Stay on this page and try again.')
+          return
+        }
       } catch (err) {
+        if (cta.autoSubmitCalendarHandoff) {
+          console.error('Unable to save before calendar handoff:', err)
+          setError('Could not save the open Time Management edit. Stay on this page and try again.')
+          return
+        }
         // A failed pre-navigation save must never trap the user on the current page.
         console.error('beforeNavigate failed; navigating anyway:', err)
       }
@@ -481,11 +645,23 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
       const targetPath = cta.to.split('?')[0]
       sessionStorage.setItem(PENDING_RETRY_KEY, JSON.stringify({ path: targetPath, prompt: cta.retryPrompt }))
     }
+    if (cta.prefillPrompt && cta.to === '/calendar') {
+      if (cta.autoSubmitCalendarHandoff) setMessageCtas(messageIndex, undefined)
+      setReplay({
+        path: '/calendar', surface: 'panel', prompt: cta.prefillPrompt,
+        kind: cta.autoSubmitCalendarHandoff ? 'approved-calendar-handoff' : 'calendar-handoff',
+      })
+      window.dispatchEvent(new Event('prepareAiReplay'))
+    }
     navigate(cta.to)
-  }, [navigate, pageContext])
+  }, [navigate, pageContext, doSend, messages, refreshProfile, sending, setMessageCtas, setReplay])
 
   const clearChat = () => {
     setMessages([])
+    setReplayStart(null)
+    setReplayReady(false)
+    setCalendarHandoffReady(false)
+    setReplayPath(null)
     setError('')
     setSentimentStates({})
     setExpandedFeedbackIdx(null)
@@ -530,6 +706,9 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
         sentiment_valence: state.valence,
         sentiment_trust: state.trust,
         feedback_text: state.feedbackText || null,
+        ...(isReplayPath(assistantMsg.guidePath)
+          ? { source_path: assistantMsg.guidePath, source_surface: 'panel' }
+          : {}),
       })
       setSentimentStates(prev => ({ ...prev, [idx]: { ...prev[idx], submitted: true, submitting: false } }))
     } catch {
@@ -538,7 +717,20 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
   }
 
   // Basic markdown-like rendering for assistant messages
-  const formatMessage = (text: string) => {
+  const formatMessage = (text: string, guidePath?: string, calendarCta?: AiAssistantCta, messageIndex?: number) => {
+    const renderGuideText = (value: string, keyPrefix: string) =>
+      value.split(/(\[GUIDE:[a-z0-9-]+\])/g).map((part, index) => {
+        const match = /^\[GUIDE:([a-z0-9-]+)\]$/.exec(part)
+        if (!match) return <span key={index}>{renderAiMessageLinks(part, `${keyPrefix}-${index}`, calendarCta && messageIndex !== undefined ? (event) => {
+          event.preventDefault()
+          void handleCtaClick({ ...calendarCta, autoSubmitCalendarHandoff: false }, messageIndex)
+        } : undefined)}</span>
+        const target = guidePath === location.pathname
+          ? getAiGuideTargets(guidePath).find(item => item.id === match[1])
+          : undefined
+        if (!target) return <span key={index}>[Guidance control unavailable on this page]</span>
+        return <GuideTargetButton key={index} target={target} active={isOpen} onUnavailable={setError} onClose={onClose} />
+      })
     const parts = text.split(/(```[\s\S]*?```)/g)
     return parts.map((part, i) => {
       if (part.startsWith('```') && part.endsWith('```')) {
@@ -565,9 +757,9 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
             const boldParts = ip.split(/(\*\*[^*]+\*\*)/g)
             return boldParts.map((bp, k) => {
               if (bp.startsWith('**') && bp.endsWith('**')) {
-                return <strong key={`${j}-${k}`}>{bp.slice(2, -2)}</strong>
+                return <strong key={`${j}-${k}`}>{renderGuideText(bp.slice(2, -2), `${i}-${j}-${k}`)}</strong>
               }
-              return <span key={`${j}-${k}`}>{renderLinks(bp, `${i}-${j}-${k}`)}</span>
+              return <span key={`${j}-${k}`}>{renderGuideText(bp, `${i}-${j}-${k}`)}</span>
             })
           })}
         </span>
@@ -578,7 +770,12 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
   const modelLabel = (() => {
     const preferredId = user?.themePreferences?.aiSettings?.preferredModel || 'openai'
     const opt = AI_MODEL_OPTIONS.find(m => m.id === preferredId)
-    return opt ? `${opt.provider} · ${opt.label}` : ''
+    if (!opt) return ''
+    if (preferredId === 'openai') {
+      const provider = status?.provider && status.provider !== 'openai' ? status.provider : opt.provider
+      return status?.model ? `${provider} · ${status.model}` : provider
+    }
+    return `${opt.provider} · ${opt.label}`
   })()
 
   const panelBody = (
@@ -769,7 +966,7 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
                         </span>
                       )}
                     </div>
-                    <div className="text-xs text-foreground whitespace-pre-wrap">{formatMessage(msg.content)}</div>
+                    <div className="text-xs text-foreground whitespace-pre-wrap">{formatMessage(msg.content, msg.guidePath, msg.ctas?.find(cta => cta.to === '/calendar' && cta.prefillPrompt), idx)}</div>
                     {(msg.ctas || (msg.cta ? [msg.cta] : [])).length > 0 && (
                       <div className="mt-3 flex flex-wrap gap-2">
                         {(msg.ctas || (msg.cta ? [msg.cta] : [])).map((cta, ctaIdx) => (
@@ -777,7 +974,11 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
                             key={`${cta.label}-${ctaIdx}`}
                             emphasis="outline"
                             size="compact"
-                            onClick={() => { void handleCtaClick(cta) }}
+                            onClick={() => { void handleCtaClick(cta, idx) }}
+                            disabled={sending && (
+                              ('applyProposal' in cta && Boolean(cta.applyProposal))
+                              || ('autoSubmitCalendarHandoff' in cta && Boolean(cta.autoSubmitCalendarHandoff))
+                            )}
                           >
                             {cta.label}
                           </Button>
@@ -840,7 +1041,7 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
                                 />
                                 <div className="flex items-start gap-1.5 text-[10px] text-muted-foreground">
                                   <Info className="h-3 w-3 shrink-0 mt-0.5" />
-                                  <span>Prompt, AI answer, and sentiment data will be stored and visible to admins.</span>
+                                  <span>Prompt, AI answer, sentiment data, and the source page will be stored and visible to admins.</span>
                                 </div>
                                 <Button
                                   intent="primary"
@@ -887,6 +1088,18 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
 
         {/* Input bar */}
         <div className="px-3 py-3 border-t border-border shrink-0">
+          {replay?.surface === 'panel' && replay.path === location.pathname && input && (
+            <div className="mb-2 text-xs text-warning" role="status">
+              Your draft is unchanged. Send or clear it to load the {replay.kind?.includes('calendar-handoff') ? 'calendar request' : 'replay prompt'}.
+              <Button emphasis="ghost" size="micro" onClick={() => setReplay(null)}>Cancel {replay.kind?.includes('calendar-handoff') ? 'request' : 'replay'}</Button>
+            </div>
+          )}
+          {replayReady && (
+            <p className="mb-2 text-xs text-info" role="status">
+              {calendarHandoffReady ? 'Calendar request ready.' : 'Replay ready.'} Review the prompt and send when ready; earlier chat history will not be sent.
+              {!replayContextReady && ' Waiting for the page assistant to load.'}
+            </p>
+          )}
           {remaining !== null && limit !== null && (
             <p className="text-[10px] text-muted-foreground mb-1.5 px-1">
               AI prompts left today: {remaining} of {limit}
@@ -913,9 +1126,11 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
               disabled={remaining === 0 || (status !== null && !status.available)}
               className="min-w-0 flex-1 max-h-40 bg-transparent outline-hidden text-xs text-foreground placeholder-muted-foreground/50 disabled:opacity-50 resize-none overflow-y-auto leading-5"
             />
+            <span className={replayReady ? 'rounded-md ring-2 ring-feature-ai motion-safe:animate-pulse motion-reduce:animate-none' : ''}>
             <button
               onClick={handleSend}
-              disabled={!input.trim() || sending || remaining === 0 || (status !== null && !status.available)}
+              aria-label="Send message"
+              disabled={!input.trim() || sending || remaining === 0 || (status !== null && !status.available) || (replayReady && !replayContextReady)}
               className="p-1.5 rounded-md bg-linear-to-br from-feature-ai to-info text-info-foreground disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
             >
               {sending ? (
@@ -924,6 +1139,7 @@ export function AiGuideSidePanel({ isOpen, onClose, onPanelChange }: AiGuideSide
                 <Send className="w-3.5 h-3.5" />
               )}
             </button>
+            </span>
           </div>
           <p id="ai-panel-message-length" className={input.length > AI_MESSAGE_MAX_LENGTH ? 'text-[10px] text-danger mt-1.5' : 'text-[10px] text-muted-foreground mt-1.5'}>
             {input.length} / {AI_MESSAGE_MAX_LENGTH} characters

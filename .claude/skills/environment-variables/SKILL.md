@@ -20,6 +20,8 @@ description: Defines environment variable structure across the Coordination Mana
    - `MAILBOX_GMAIL_REDIRECT_URI`, `MAILBOX_OUTLOOK_REDIRECT_URI` - server config, not secret; set explicitly in production. If unset the server derives the URI from the request `Host` header (weaker fallback) and it must still match a pre-registered URI
    - `ZOOM_CLIENT_SECRET` - backend only
    - `TURNSTILE_SECRET_KEY` - backend only (verify side)
+   - `SUBMISSIONS_API_KEY` - backend only; optional read-only bearer key for `GET /api/submissions` (timing-safe compare; unset disables key access)
+   - `SUBMISSION_ALLOWED_ORIGINS` - API config, not secret; comma-separated external origins allowed for `POST /api/submissions` only (per-route CORS, global allowlist unchanged)
 
 2. **Pick the .env file** (each app also has `.env.example`):
    | App | File | Key variables |
@@ -37,11 +39,14 @@ description: Defines environment variable structure across the Coordination Mana
    - Zoom/Luma: `ZOOM_VERIFICATION_TOKEN`, `ZOOM_ENCRYPTION_KEY`, `LUMA_ENCRYPTION_KEY` (both fall back to `ENCRYPTION_KEY`)
    - URLs: `PUBLIC_API_URL`, `API_URL`; dev only: `ALLOW_INSECURE_DEV_SIGNING`
    - Guardian: `GUARDIAN_INSTANCE_LABEL`, `GUARDIAN_FORCE_TAKEOVER`
+   - Data submissions: `SUBMISSION_ALLOWED_ORIGINS`, `SUBMISSIONS_API_KEY`
    - `DATABASE_URL` is for psql migrations only, not read at runtime
    - `apps/api/.env.example` lists all of these (optional ones commented out with their defaults) and starts with agent guidance: placeholders only, add every new `process.env` var there with a one-line comment.
    - The Setup wizard (`/setup`, `services/local-config.ts` whitelist) writes the app `.env` files; bots exit 0 when disabled or unconfigured.
 
 3. **Add to `.env.example`** with a placeholder (`your_supabase_url`, `<64-hex-chars>`), grouped under headers (Database, OAuth, Discord, AI, SMTP, ...). Then add the real value to the git-ignored `.env`.
+
+   **Coding-agent boundary:** Git ignore prevents accidental tracking; it does not prevent a coding agent running with the same workspace or user permissions from reading a credential or using a process that has it. A local web client using a hosted API should use only public `VITE_*` configuration. If a local API must access production data, it needs a server-side credential; moving that credential outside the workspace alone does not isolate it from the agent. Prefer least-privilege/non-production credentials where feasible, and use an isolated agent environment for sensitive work.
 
 4. **Source the value**:
    | Variable | Source |

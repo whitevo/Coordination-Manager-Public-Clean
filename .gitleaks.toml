@@ -28,6 +28,20 @@ regexes = [
 paths = [
   '''^Code/packages/database/tests/guardian-ban-time-check\.sql$''',
 ]
+[[rules.allowlists]]
+description = "Exact synthetic Discord IDs in calendar-source and event test fixtures"
+condition = "AND"
+regexTarget = "secret"
+regexes = [
+  '^(123456789012345678|223456789012345678)$',
+]
+paths = [
+  '''^Code/apps/api/src/routes/__tests__/user-events\.test\.ts$''',
+  '''^Code/apps/api/src/services/__tests__/discord-calendar-source\.test\.ts$''',
+  '''^Code/apps/web/src/pages/__tests__/CoordinateEventsPage\.test\.tsx$''',
+  '''^Code/apps/web/src/pages/__tests__/CalendarPage\.test\.tsx$''',
+  '''^Code/packages/database/tests/discord-event-exports\.sql$''',
+]
 
 [[rules]]
 # Suppress false positive on the JWT-shaped placeholder value used to keep

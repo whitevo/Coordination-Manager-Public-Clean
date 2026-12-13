@@ -796,7 +796,7 @@ export default function FeedbackPage() {
 
       {/* AI Feedback Tab */}
       {feedbackTab === 'ai' && canViewAiFeedback ? (
-        <AiFeedbackPage embedded statusOrder={statusOrder} />
+        <AiFeedbackPage embedded />
       ) : feedbackTab === 'support' ? (
       <>
         {/* ── Support Request Form ── */}

@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { MAX_TIMEZONES, findTimezone, detectLocalTimezone } from './timezone-data'
 import type { TimezoneEntry } from './timezone-data'
 
@@ -50,6 +50,18 @@ function saveState(state: TimezoneState): void {
   }
 }
 
+const PRIMARY_CHANGED_EVENT = 'cm:timezone-primary-changed'
+
+/**
+ * Persist a new primary timezone made outside a timezone selector (e.g. an
+ * approved AI change) and update every mounted persisted timezone hook.
+ */
+export function setStoredPrimaryTimezone(iana: string): void {
+  const current = loadState()
+  saveState({ primary: iana, additional: current.additional.filter((a) => a !== iana) })
+  window.dispatchEvent(new Event(PRIMARY_CHANGED_EVENT))
+}
+
 export interface UseTimezonesReturn {
   /** Primary timezone IANA identifier */
   primary: string
@@ -58,7 +70,7 @@ export interface UseTimezonesReturn {
   /** All active timezones (primary + additional) */
   all: string[]
   /** Set the primary timezone */
-  setPrimary: (iana: string) => void
+  setPrimary: (iana: string, options?: { persist?: boolean }) => void
   /** Add an additional timezone (max 2) */
   addTimezone: (iana: string) => void
   /** Remove an additional timezone by IANA id */
@@ -92,16 +104,37 @@ export function useTimezones(overridePrimary?: string, options?: TimezoneOptions
 
   const primary = overridePrimary || state.primary
   const persist = options?.persist ?? true
+  const persistedPrimary = useRef(state.primary)
+  const temporaryPrimary = useRef(false)
   const persistState = useCallback((next: TimezoneState) => {
-    if (persist) saveState(next)
+    if (persist) {
+      saveState(temporaryPrimary.current
+        ? { primary: persistedPrimary.current, additional: next.additional.filter(a => a !== persistedPrimary.current) }
+        : next)
+    }
   }, [persist])
 
-  const setPrimary = useCallback((iana: string) => {
+  useEffect(() => {
+    if (!persist) return
+    const reload = () => {
+      const loaded = loadState()
+      persistedPrimary.current = loaded.primary
+      temporaryPrimary.current = false
+      setState(loaded)
+    }
+    window.addEventListener(PRIMARY_CHANGED_EVENT, reload)
+    return () => window.removeEventListener(PRIMARY_CHANGED_EVENT, reload)
+  }, [persist])
+
+  const setPrimary = useCallback((iana: string, primaryOptions?: { persist?: boolean }) => {
+    const shouldPersistPrimary = primaryOptions?.persist !== false
+    temporaryPrimary.current = !shouldPersistPrimary
+    if (!temporaryPrimary.current) persistedPrimary.current = iana
     setState((prev) => {
       // Remove from additional if it was there
       const additional = prev.additional.filter((a) => a !== iana)
       const next = { primary: iana, additional }
-      persistState(next)
+      if (shouldPersistPrimary) persistState(next)
       return next
     })
   }, [persistState])

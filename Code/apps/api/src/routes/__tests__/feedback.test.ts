@@ -262,6 +262,58 @@ describe('Feedback Routes', () => {
     })
   })
 
+  // ─── GET /api/feedback/support/open-count (nav badge poll) ─
+
+  describe('GET /support/open-count', () => {
+    it('returns { count: 0 } for non-admins without querying the database', async () => {
+      const res = await request(app).get('/api/feedback/support/open-count')
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ count: 0 })
+      expect(mockFrom).not.toHaveBeenCalled()
+    })
+
+    it('returns the open support request count for admins', async () => {
+      mockIsAdmin = true
+      await createApp()
+
+      queueThenResult({ count: 4, error: null })
+
+      const res = await request(app).get('/api/feedback/support/open-count')
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ count: 4 })
+      expect(mockFrom).toHaveBeenCalledWith('feedback')
+      expect(mockSelect).toHaveBeenCalledWith('id', { count: 'exact', head: true })
+      expect(mockEq).toHaveBeenCalledWith('category', 'support')
+      expect(mockEq).toHaveBeenCalledWith('status', 'open')
+    })
+
+    it('normalizes a missing count to 0 for admins', async () => {
+      mockIsAdmin = true
+      await createApp()
+
+      queueThenResult({ data: null, error: null })
+
+      const res = await request(app).get('/api/feedback/support/open-count')
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ count: 0 })
+    })
+
+    it('returns 500 when the count query fails', async () => {
+      mockIsAdmin = true
+      await createApp()
+
+      queueThenResult({ error: { message: 'boom' } })
+
+      const res = await request(app).get('/api/feedback/support/open-count')
+
+      expect(res.status).toBe(500)
+      expect(res.body.error).toBeTruthy()
+    })
+  })
+
   // ─── PATCH /api/feedback/:id (admin status update) ────────
 
   describe('PATCH /:id', () => {

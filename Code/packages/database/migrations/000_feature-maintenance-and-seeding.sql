@@ -202,7 +202,7 @@ COMMENT ON COLUMN public.users.signup_source IS 'Origin of account creation: pro
 CREATE TABLE IF NOT EXISTS public.user_event_sync_prefs (
   id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  source_type TEXT NOT NULL CHECK (source_type IN ('google_oauth', 'google_public_url', 'coordination_calendar')),
+  source_type TEXT NOT NULL CHECK (source_type IN ('google_oauth', 'google_public_url', 'coordination_calendar', 'discord_events')),
   source_id TEXT NOT NULL,
   auto_sync BOOLEAN NOT NULL DEFAULT TRUE,
   auto_publish_new BOOLEAN NOT NULL DEFAULT FALSE,

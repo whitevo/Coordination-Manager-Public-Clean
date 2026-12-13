@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { startOfWeek } from 'date-fns'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import {
   installDefaultApiMocks,
@@ -69,6 +69,92 @@ describe('TimeManagement time adjustment', () => {
     }]
   }
 
+  it('prevents native text selection only when starting a time selection', async () => {
+    renderPage()
+    const text = await screen.findByText('No meetings found on the selected calendars.')
+    const selection = window.getSelection()
+    const range = document.createRange()
+    range.selectNodeContents(text)
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+
+    const column = screen.getByTestId('calendar-day-column-0')
+    vi.spyOn(column, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 1440, width: 100, height: 1440, toJSON: () => ({}),
+    })
+    const rightClick = createEvent.mouseDown(column, { button: 2, clientX: 50, clientY: 300 })
+    fireEvent(column, rightClick)
+    expect(rightClick.defaultPrevented).toBe(false)
+
+    const dragStart = createEvent.mouseDown(column, { button: 0, clientX: 50, clientY: 300 })
+    fireEvent(column, dragStart)
+    expect(dragStart.defaultPrevented).toBe(true)
+    expect(selection?.toString()).toBe('No meetings found on the selected calendars.')
+    expect(screen.getByTestId('selection-day-segment-0')).toBeInTheDocument()
+    fireEvent.pointerUp(window)
+    selection?.removeAllRanges()
+  })
+
+  it('selects overlapping items across a continuous multi-day drag without selecting outside items', async () => {
+    persistedEvents = [
+      { id: 'first', title: 'First overlap', start_time: timestamp(0, 750), end_time: timestamp(0, 780) },
+      { id: 'overnight', title: 'Overnight overlap', start_time: timestamp(0, 1410), end_time: timestamp(1, 30) },
+      { id: 'second', title: 'Second overlap', start_time: timestamp(1, 600), end_time: timestamp(1, 630) },
+      { id: 'outside', title: 'Outside range', start_time: timestamp(1, 660), end_time: timestamp(1, 690) },
+    ].map((event) => ({
+      ...event, description: null, meeting_link: null, location: null, source_type: 'manual',
+      source_id: 'mode-main', category_ids: [], recurrence_rule: { type: 'none' },
+    }))
+    renderPage()
+    await screen.findAllByText('First overlap')
+    const first = screen.getByTestId('calendar-day-column-0')
+    const second = screen.getByTestId('calendar-day-column-1')
+    vi.spyOn(first, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 1440, width: 100, height: 1440, toJSON: () => ({}),
+    })
+    vi.spyOn(second, 'getBoundingClientRect').mockReturnValue({
+      x: 100, y: 0, left: 100, top: 0, right: 200, bottom: 1440, width: 100, height: 1440, toJSON: () => ({}),
+    })
+
+    fireEvent.mouseDown(first, { button: 0, clientX: 50, clientY: 750 })
+    fireEvent.mouseMove(second, { clientX: 140, clientY: 600 })
+    expect(screen.queryByTestId('selection-day-segment-1')).not.toBeInTheDocument()
+    fireEvent.mouseMove(second, { clientX: 141, clientY: 600 })
+    expect(screen.getByTestId('selection-day-segment-1')).toBeInTheDocument()
+    fireEvent.pointerUp(window)
+    fireEvent.contextMenu(screen.getByTestId('selection-day-segment-1'), { clientX: 141, clientY: 600 })
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Select Overlapping Items' }))
+
+    for (const title of ['First overlap', 'Overnight overlap', 'Second overlap']) {
+      expect(screen.getAllByText(title)[0].closest('[data-time-management-item="true"]')).toHaveAttribute('data-multi-selected', 'true')
+    }
+    expect(screen.getAllByText('Outside range')[0].closest('[data-time-management-item="true"]')).not.toHaveAttribute('data-multi-selected')
+    fireEvent.contextMenu(screen.getAllByText('First overlap')[0], { clientX: 50, clientY: 750 })
+    expect(await screen.findByText('Multi-select (3 items)')).toBeInTheDocument()
+  })
+
+  it('extends backwards only after the threshold and shrinks back to the original anchor', async () => {
+    renderPage()
+    await screen.findByText('No meetings found on the selected calendars.')
+    const first = screen.getByTestId('calendar-day-column-0')
+    const second = screen.getByTestId('calendar-day-column-1')
+    vi.spyOn(first, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 1440, width: 100, height: 1440, toJSON: () => ({}),
+    })
+    vi.spyOn(second, 'getBoundingClientRect').mockReturnValue({
+      x: 100, y: 0, left: 100, top: 0, right: 200, bottom: 1440, width: 100, height: 1440, toJSON: () => ({}),
+    })
+    fireEvent.mouseDown(second, { button: 0, clientX: 150, clientY: 300 })
+    fireEvent.mouseMove(first, { clientX: 60, clientY: 600 })
+    expect(screen.queryByTestId('selection-day-segment-0')).not.toBeInTheDocument()
+    fireEvent.mouseMove(first, { clientX: 59, clientY: 600 })
+    expect(screen.getByTestId('selection-day-segment-0')).toBeInTheDocument()
+    fireEvent.mouseMove(second, { clientX: 150, clientY: 270 })
+    expect(screen.queryByTestId('selection-day-segment-0')).not.toBeInTheDocument()
+    expect(screen.getByTestId('selection-day-segment-1')).toHaveStyle({ top: '234px', height: '52px' })
+    fireEvent.pointerUp(window)
+  })
+
   async function openItemAdjuster(width: number, fullView: boolean) {
     renderPage(width)
     fireEvent.click((await screen.findAllByText('Adjustable item'))[0])
@@ -90,7 +176,7 @@ describe('TimeManagement time adjustment', () => {
     fireEvent.click(screen.getByTitle('Open full view editor'))
     const overlay = screen.getByTestId('full-editor-overlay')
     const surface = within(overlay)
-    const reveal = await surface.findByRole('button', { name: 'Reveal more tools' })
+    const reveal = await surface.findByRole('button', { name: 'Reveal more tools' }, { timeout: 5000 })
     expect(reveal.previousElementSibling).toHaveTextContent('Guiding')
     expect(reveal).not.toHaveClass('min-h-11')
     expect(reveal).toHaveClass('h-8', 'px-2.5')
@@ -110,7 +196,7 @@ describe('TimeManagement time adjustment', () => {
     expect(bold.parentElement?.parentElement).toHaveClass('animate-in', 'slide-in-from-top-3', 'zoom-in-95', 'duration-500', 'motion-reduce:animate-none')
     expect(bold.parentElement?.parentElement).toHaveClass('tools-reveal-highlight')
     expect(surface.getByRole('button', { name: 'Guiding' })).not.toHaveClass('tools-reveal-highlight')
-    expect(surface.getByRole('button', { name: 'Add Location' }).parentElement).toBe(bold.parentElement?.parentElement)
+    expect(surface.getByRole('button', { name: 'Add Location' }).parentElement?.parentElement).toBe(bold.parentElement?.parentElement)
     expect(surface.getByRole('button', { name: 'Adjust Time' })).toBeInTheDocument()
     fireEvent.click(surface.getByRole('button', { name: 'Close' }))
     expect(screen.queryByTestId('full-editor-overlay')).not.toBeInTheDocument()
@@ -136,8 +222,8 @@ describe('TimeManagement time adjustment', () => {
     vi.useFakeTimers()
     try {
       fireEvent.click(surface.getByRole('button', { name: 'Reveal more tools' }))
-      const tools = surface.getByRole('button', { name: 'Add Location' }).parentElement
-      const adjuster = surface.getByRole('button', { name: 'Adjust Time' }).parentElement?.parentElement
+      const tools = surface.getByRole('button', { name: 'Add Location' }).parentElement?.parentElement
+      const adjuster = surface.getByTestId('full-view-time-controls').parentElement
       expect(tools).toHaveClass('tools-reveal-highlight')
       expect(adjuster).toHaveClass('tools-reveal-highlight')
       act(() => { vi.advanceTimersByTime(1999) })
@@ -168,6 +254,40 @@ describe('TimeManagement time adjustment', () => {
     expect(surface.getByRole('button', { name: 'Add Location' })).toBeInTheDocument()
     expect(surface.getByTestId('full-editor-body')).not.toHaveClass('overflow-y-auto')
     expect(overlay.querySelector('.markdown-editor')).toHaveClass('h-full', 'overflow-y-auto')
+  })
+
+  it.each([390, 1400])('places time and recurrence controls side by side and preserves settings when switching at width %i', async (width) => {
+    seedItem(0, 600, 30)
+    renderPage(width)
+    fireEvent.click((await screen.findAllByText('Adjustable item'))[0])
+    await screen.findByPlaceholderText(TITLE_PLACEHOLDER)
+    fireEvent.click(screen.getByTitle('Open full view editor'))
+    const surface = within(screen.getByTestId('full-editor-overlay'))
+    const recurrence = surface.getByRole('button', { name: 'Recurrence' })
+    if (width < 768) {
+      expect(recurrence).toBeVisible()
+      fireEvent.click(await surface.findByRole('button', { name: 'Reveal more tools' }))
+    }
+
+    const adjust = surface.getByRole('button', { name: 'Adjust Time' })
+    expect(adjust.parentElement?.parentElement?.parentElement).toBe(recurrence.parentElement?.parentElement?.parentElement)
+    expect(adjust.parentElement?.parentElement?.parentElement).toHaveClass('gap-2')
+    fireEvent.click(adjust)
+    fireEvent.click(surface.getByRole('button', { name: '60m' }))
+    expect(adjust).toHaveAttribute('aria-expanded', 'true')
+
+    fireEvent.click(recurrence)
+    expect(adjust).toHaveAttribute('aria-expanded', 'false')
+    expect(recurrence).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(surface.getByRole('button', { name: 'Weekly' }))
+
+    fireEvent.click(adjust)
+    expect(recurrence).toHaveAttribute('aria-expanded', 'false')
+    expect(surface.getByRole('button', { name: '60m' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(recurrence)
+    expect(surface.getByRole('button', { name: 'Weekly' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(recurrence)
+    expect(recurrence).toHaveAttribute('aria-expanded', 'false')
   })
 
   it.each([

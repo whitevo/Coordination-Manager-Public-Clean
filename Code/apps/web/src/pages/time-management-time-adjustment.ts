@@ -16,6 +16,38 @@ export interface DayTimeRange extends TimeRange {
   dayIndex: number
 }
 
+interface DragDayColumn {
+  dayIndex: number
+  left: number
+  right: number
+}
+
+export function getDragSelectionDay(anchorDay: number, clientX: number, columns: DragDayColumn[]): number {
+  let day = anchorDay
+  for (const column of columns) {
+    const width = column.right - column.left
+    if (width <= 0) continue
+    if (column.dayIndex > anchorDay && clientX > column.left + width * 0.4) {
+      day = Math.max(day, column.dayIndex)
+    } else if (column.dayIndex < anchorDay && clientX < column.right - width * 0.4) {
+      day = Math.min(day, column.dayIndex)
+    }
+  }
+  return day
+}
+
+export function getDraggedTimeRange(anchor: DayTimeRange, dayIndex: number, minute: number, slotMinutes: number): DayTimeRange {
+  const endpoint = Math.floor(minute / slotMinutes) * slotMinutes
+  const anchorAbsolute = anchor.dayIndex * MINUTES_IN_DAY + anchor.startMinute
+  const endpointAbsolute = dayIndex * MINUTES_IN_DAY + endpoint
+  const start = Math.min(anchorAbsolute, endpointAbsolute)
+  return {
+    dayIndex: Math.floor(start / MINUTES_IN_DAY),
+    startMinute: start % MINUTES_IN_DAY,
+    endMinute: start % MINUTES_IN_DAY + Math.abs(endpointAbsolute - anchorAbsolute) + slotMinutes,
+  }
+}
+
 export function adjustTimeRangeEdge({
   startMinute,
   endMinute,

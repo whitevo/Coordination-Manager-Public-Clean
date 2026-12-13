@@ -16,6 +16,16 @@ export type FeatureFlag = 'admin' | 'jwt' | 'google' | 'discord' | 'smtp' | 'cap
 /** Features the operator can disable from the Setup page. */
 export type DisableableFeature = 'discord-coord' | 'discord-guardian' | 'ai' | 'captcha'
 
+export function getRequiredDatabaseKeys(environment: string): string[] {
+  return [
+    'SUPABASE_URL',
+    'SUPABASE_KEY',
+    environment === 'production'
+      ? 'SUPABASE_SECRET_KEY_PRODUCTION'
+      : 'SUPABASE_SECRET_KEY_LOCALHOST',
+  ]
+}
+
 export interface SetupStatus {
   mode: DeploymentMode
   setupCompleted: boolean

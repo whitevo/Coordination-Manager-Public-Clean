@@ -1,8 +1,9 @@
 import { lazy, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react'
 import { useMobileMenuHeight } from '../hooks/use-mobile-menu-height'
 import { dismissPanelsForMobileNavigation } from '../hooks/use-mobile-navigation-panel-dismiss'
+import { useMailboxPrewarm } from '../hooks/use-mailbox-prewarm'
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom'
-import { Calendar, CalendarPlus, Home, User, LogOut, ChevronDown, ChevronRight, Compass, AlertTriangle, Palette, Megaphone, MessageSquare, MessageCircle, Menu, X, Sparkles, Bell, Shield, Wrench, CalendarDays, CalendarClock, Users, Wallet, UserPlus, WifiOff, Eye, LifeBuoy, Video, Loader2, ExternalLink, Info, SlidersHorizontal, Inbox, LayoutGrid, FileText, Clock, Scale, Flag } from 'lucide-react'
+import { Calendar, CalendarPlus, Home, User, LogOut, ChevronDown, ChevronRight, Compass, AlertTriangle, Palette, Megaphone, MessageSquare, MessageCircle, Menu, X, Sparkles, Bell, Shield, Wrench, CalendarDays, CalendarClock, Users, Wallet, UserPlus, WifiOff, Eye, LifeBuoy, Video, Loader2, ExternalLink, Info, SlidersHorizontal, Inbox, LayoutGrid, FileText, Clock, Scale, Flag, Archive } from 'lucide-react'
 import { detectWallets } from '../lib/cardano-wallet'
 import type { WalletInfo } from '../lib/cardano-types'
 import { generateManagedWallet } from '../lib/managed-wallet'
@@ -30,8 +31,10 @@ import {
   announceRemoteNewMail,
   buildMailboxNotificationFlagKey,
   readMailboxNotificationFlag,
+  readMailboxNotificationVisit,
   resolveMailboxNotificationFlagFromCheck,
   writeMailboxNotificationFlag,
+  writeMailboxNotificationVisit,
 } from '../pages/mailbox-notifications'
 
 const AiGuideSidePanel = lazy(async () => ({ default: (await import('./AiGuideSidePanel')).AiGuideSidePanel }))
@@ -69,6 +72,9 @@ const THEME_SETTINGS_PATH = '/settings?tab=profile&section=theme-mode'
 const MAILBOX_NOTIFICATION_POLL_INTERVAL_MS = 120_000
 const MAILBOX_ACTIVE_NEW_MAIL_SYNC_INTERVAL_MS = 5 * 60_000
 
+// How often admins poll for open support requests so the Assistance / Support badge stays current.
+const SUPPORT_OPEN_POLL_INTERVAL_MS = 120_000
+
 function loadActivePanel(): PanelId {
   try {
     const value = sessionStorage.getItem(ACTIVE_PANEL_KEY)
@@ -84,7 +90,7 @@ type NavRouteToolKey =
   | 'events-calendar' | 'calendars' | 'create-calendar' | 'time-management'
   | 'mailbox' | 'mailbox-people' | 'mailbox-invitations' | 'mailbox-settings'
   | 'distribute' | 'distribute-templates' | 'distribute-scheduled' | 'distribute-responses'
-  | 'coordinate-events' | 'documentation' | 'guardian' | 'admin-oversight' | 'admin-users'
+  | 'coordinate-events' | 'documentation' | 'guardian' | 'admin-oversight' | 'admin-users' | 'admin-swarm-archive'
 type NavQuickToolKey = NavRouteToolKey | Exclude<PanelId, null>
 
 const NAV_QUICK_TOOLS_KEY = 'cm-nav-quick-tools'
@@ -109,8 +115,9 @@ const NAV_TOOL_META: Record<NavQuickToolKey, NavToolMeta> = {
   'distribute-responses': { panel: false, to: '/distribute?tab=responses', label: 'Distribute Responses', icon: MessageSquare, needsAuth: true },
   'coordinate-events': { panel: false, to: '/coordinate-events', label: 'Coordinate Events', icon: CalendarDays, needsAuth: true },
   guardian: { panel: false, to: '/guardian', label: 'Discord Guardian', icon: Shield, needsAuth: true },
-  'admin-oversight': { panel: false, to: '/admin/oversight', label: 'Platform Oversight', icon: Eye, needsAuth: true },
+  'admin-oversight': { panel: false, to: '/admin/oversight', label: 'Platform Oversight', icon: Eye },
   'admin-users': { panel: false, to: '/admin/users', label: 'User List', icon: Users, needsAuth: true },
+  'admin-swarm-archive': { panel: false, to: '/admin/swarm-archive', label: 'Swarm Archive', icon: Archive, needsAuth: true },
   documentation: { panel: false, to: DOCS_OVERVIEW_URL, label: 'Documentation', icon: FileText, external: true },
   ai: { panel: true, label: 'AI Assistant', icon: Sparkles },
   chat: { panel: true, label: 'Chat', icon: MessageCircle },
@@ -125,7 +132,7 @@ const NAV_QUICK_TOOL_ORDER: NavQuickToolKey[] = [
   'mailbox', 'mailbox-people', 'mailbox-invitations', 'mailbox-settings',
   'distribute', 'distribute-templates', 'distribute-scheduled', 'distribute-responses',
   'coordinate-events', 'ai', 'chat', 'support', 'feedback', 'commons', 'documentation',
-  'guardian', 'admin-oversight', 'admin-users',
+  'guardian', 'admin-oversight', 'admin-users', 'admin-swarm-archive',
 ]
 
 function getNavQuickLabel(key: NavQuickToolKey, wordCount: number): string {
@@ -246,6 +253,8 @@ export default function Layout() {
   
   const { user, isAuthenticated, isLoading: authLoading, isTraveler, login, loginAsTraveler, registerWithManagedWallet, logout, refreshProfile } = useAuth()
 
+  useMailboxPrewarm(user?.id, isAuthenticated && !isTraveler, location.pathname)
+
   const mailboxNotificationFlagKey = buildMailboxNotificationFlagKey(user?.id || 'guest')
   const [hasMailboxNotification, setHasMailboxNotification] = useState(false)
 
@@ -270,6 +279,25 @@ export default function Layout() {
     }
   }, [mailboxNotificationFlagKey])
 
+  useEffect(() => {
+    if (!isAuthenticated || isTraveler || !user?.id) return
+    const userKey = user.id
+    if (location.pathname !== '/mailbox') {
+      if (!readMailboxNotificationVisit(userKey)) {
+        writeMailboxNotificationVisit(userKey, new Date().toISOString())
+        writeMailboxNotificationFlag(mailboxNotificationFlagKey, false)
+      }
+      return
+    }
+
+    const acknowledgeVisit = () => {
+      writeMailboxNotificationVisit(userKey, new Date().toISOString())
+      writeMailboxNotificationFlag(mailboxNotificationFlagKey, false)
+    }
+    acknowledgeVisit()
+    return acknowledgeVisit
+  }, [isAuthenticated, isTraveler, user?.id, location.pathname, mailboxNotificationFlagKey])
+
   // Background poll so the badge can light up from any page, not only while the Mailbox
   // page itself is mounted (that page also does its own faster, more precise check).
   useEffect(() => {
@@ -279,7 +307,12 @@ export default function Layout() {
     let fastSyncInFlight = false
     let lastFastSyncAt = 0
 
-    const applyNotificationCheck = (result: { enabled?: unknown; hasNew?: unknown }): boolean => {
+    const applyNotificationCheck = (result: { enabled?: unknown; hasNew?: unknown }, since: string): boolean => {
+      if (!user?.id || readMailboxNotificationVisit(user.id) !== since) return true
+      if (pathnameRef.current === '/mailbox') {
+        if (result.hasNew === true) announceRemoteNewMail()
+        return result.enabled === false || result.hasNew === true
+      }
       const currentValue = readMailboxNotificationFlag(mailboxNotificationFlagKey)
       const nextValue = resolveMailboxNotificationFlagFromCheck(currentValue, result)
       if (nextValue !== currentValue) {
@@ -326,15 +359,19 @@ export default function Layout() {
 
     const checkForNewMail = async () => {
       try {
-        const { data } = await dedupedGet<{ enabled?: boolean; hasNew?: boolean; deferred?: boolean }>('/api/mailbox/notifications/check')
-        if (!cancelled && applyNotificationCheck(data || {})) return
+        if (!user?.id) return
+        const since = readMailboxNotificationVisit(user.id)
+        if (!since) return
+        const config = { params: { since } }
+        const { data } = await dedupedGet<{ enabled?: boolean; hasNew?: boolean; deferred?: boolean }>('/api/mailbox/notifications/check', config)
+        if (!cancelled && applyNotificationCheck(data || {}, since)) return
 
         if (cancelled || data?.deferred === true) return
         const didSync = await syncNewMailForActiveUser()
         if (!didSync || cancelled) return
 
-        const refreshed = await dedupedGet<{ enabled?: boolean; hasNew?: boolean }>('/api/mailbox/notifications/check')
-        if (!cancelled) applyNotificationCheck(refreshed.data || {})
+        const refreshed = await dedupedGet<{ enabled?: boolean; hasNew?: boolean }>('/api/mailbox/notifications/check', config)
+        if (!cancelled) applyNotificationCheck(refreshed.data || {}, since)
       } catch {
         // Best-effort background poll; failures are silent and retried on the next tick.
       }
@@ -346,7 +383,7 @@ export default function Layout() {
       cancelled = true
       clearInterval(timer)
     }
-  }, [isAuthenticated, isTraveler, mailboxNotificationFlagKey])
+  }, [isAuthenticated, isTraveler, mailboxNotificationFlagKey, user?.id])
 
   // Tools requiring a full account: redirect to login (or traveler upgrade) instead of navigating.
   const goToTool = useCallback((e: React.MouseEvent, path: string) => {
@@ -444,13 +481,40 @@ export default function Layout() {
     return () => window.removeEventListener('adminPowersChanged', handler)
   }, [isAdmin])
 
+  // Admin-only background poll: light up the Assistance / Support badge from any page
+  // while at least one support request (feedback category 'support') is still open.
+  const [hasOpenSupportRequests, setHasOpenSupportRequests] = useState(false)
+  useEffect(() => {
+    if (!isAdmin) {
+      setHasOpenSupportRequests(false)
+      return
+    }
+
+    let cancelled = false
+    const checkOpenSupportRequests = async () => {
+      try {
+        const { data } = await dedupedGet<{ count?: number }>('/api/feedback/support/open-count')
+        if (!cancelled) setHasOpenSupportRequests((data?.count || 0) > 0)
+      } catch {
+        // Best-effort background poll; failures are silent and retried on the next tick.
+      }
+    }
+
+    void checkOpenSupportRequests()
+    const timer = setInterval(() => { void checkOpenSupportRequests() }, SUPPORT_OPEN_POLL_INTERVAL_MS)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [isAdmin])
+
   const [activePanel, setActivePanel] = useState<PanelId>(loadActivePanel)
   const leftEdgeTouchStartRef = useRef<number | null>(null)
 
   // Pinned "quick button" tools shown on the left side of the nav bar.
   const [navQuickTools, setNavQuickTools] = useState<NavQuickToolKey[]>(loadNavQuickTools)
   const visibleNavQuickTools = useMemo(
-    () => navQuickTools.filter(key => isNavQuickToolVisible(key, !!isAdmin && adminBlockPower)),
+    () => navQuickTools.filter(key => isNavQuickToolVisible(key, !!isAdmin && adminBlockPower, !!isAdmin)),
     [navQuickTools, isAdmin, adminBlockPower],
   )
   const [animatedNavQuickTools, setAnimatedNavQuickTools] = useState<NavQuickToolKey[]>([])
@@ -685,6 +749,12 @@ export default function Layout() {
     const handler = () => setActivePanel(prev => prev === 'ai' ? null : 'ai')
     window.addEventListener('openAiPanel', handler)
     return () => window.removeEventListener('openAiPanel', handler)
+  }, [])
+
+  useEffect(() => {
+    const handler = () => setActivePanel('ai')
+    window.addEventListener('prepareAiReplay', handler)
+    return () => window.removeEventListener('prepareAiReplay', handler)
   }, [])
 
   // Listen for requests to open the Feedback panel from child pages
@@ -1026,6 +1096,12 @@ export default function Layout() {
                           key={key}
                           type="button"
                           onClick={() => {
+                            if (panelKey === 'support' && hasOpenSupportRequests) {
+                              // Badged for admins: jump straight to the support request list.
+                              setActivePanel(null)
+                              navigate('/feedback?tab=support')
+                              return
+                            }
                             if (panelKey === 'commons') {
                               if (activePanel === 'commons') {
                                 setActivePanel(null)
@@ -1036,11 +1112,14 @@ export default function Layout() {
                               setActivePanel(activePanel === panelKey ? null : panelKey)
                             }
                           }}
-                          className={itemClass}
+                          className={`relative ${itemClass}`}
                           aria-label={meta.label}
                           title={meta.label}
                         >
                           <Icon className="h-4 w-4" />
+                          {key === 'support' && hasOpenSupportRequests && (
+                            <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-danger" aria-hidden="true" />
+                          )}
                         </button>
                       )
                     }
@@ -1109,6 +1188,12 @@ export default function Layout() {
                         key={key}
                         type="button"
                         onClick={() => {
+                          if (panelKey === 'support' && hasOpenSupportRequests) {
+                            // Badged for admins: jump straight to the support request list.
+                            setActivePanel(null)
+                            navigate('/feedback?tab=support')
+                            return
+                          }
                           if (panelKey === 'commons') {
                             if (isOpenPanel) {
                               setActivePanel(null)
@@ -1128,7 +1213,12 @@ export default function Layout() {
                         title={meta.label}
                       >
                         <span className="flex items-center gap-1.5 whitespace-nowrap">
-                          <Icon className="w-4 h-4" />
+                          <span className="relative inline-flex">
+                            <Icon className="w-4 h-4" />
+                            {key === 'support' && hasOpenSupportRequests && (
+                              <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
+                            )}
+                          </span>
                           {quickLabel && <span>{quickLabel}</span>}
                         </span>
                       </button>
@@ -1223,7 +1313,7 @@ export default function Layout() {
                 >
                   <button
                     className={`flex items-center gap-1 px-2 xl:px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                      isActive('/events-calendar') || isActive('/calendars') || isActive('/calendar') || isActive('/time-management') || isActive('/mailbox') || isActive('/distribute') || isActive('/coordinate-events') || isActive('/guardian') || isActive('/admin/users') || isActive('/admin/oversight')
+                      isActive('/events-calendar') || isActive('/calendars') || isActive('/calendar') || isActive('/time-management') || isActive('/mailbox') || isActive('/distribute') || isActive('/coordinate-events') || isActive('/guardian') || isActive('/admin/users') || isActive('/admin/oversight') || isActive('/admin/swarm-archive')
                         ? 'bg-accent/30 text-foreground'
                         : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
                     }`}
@@ -1238,20 +1328,7 @@ export default function Layout() {
                     // Wrapper is a zero-size positioning anchor; both boxes below are absolutely
                     // positioned against it so the main list never shifts when the flyout appears.
                     <div className={`absolute right-0 mt-1 ${OVERLAY_LAYER_CLASS.popover}`}>
-                      <div className="absolute right-0 top-0 w-72 bg-popover text-popover-foreground rounded-lg shadow-lg border border-border py-1">
-                      <Link
-                        to="/events-calendar"
-                        onClick={() => setShowToolsMenu(false)}
-                        className={`flex items-center gap-2.5 px-4 py-2.5 text-sm transition-colors ${
-                          isActive('/events-calendar')
-                            ? 'bg-accent/30 text-foreground'
-                            : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
-                        }`}
-                      >
-                        <QuickPinButton pinned={navQuickTools.includes('events-calendar')} onToggle={() => toggleNavQuickTool('events-calendar')} label="All Public Events" />
-                        <CalendarDays className="h-4 w-4" />
-                        All Public Events
-                      </Link>
+                      <div data-testid="desktop-tools-menu" className="absolute right-0 top-0 w-72 bg-popover text-popover-foreground rounded-lg shadow-lg border border-border py-1">
                       <Link
                         to="/calendars"
                         state={fromCalendarView ? { fromCalendarView: true } : undefined}
@@ -1268,6 +1345,32 @@ export default function Layout() {
                         <Calendar className="h-4 w-4" />
                         Coordination Calendars
                         <ChevronRight className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      </Link>
+                      <Link
+                        to="/events-calendar"
+                        onClick={() => setShowToolsMenu(false)}
+                        className={`flex items-center gap-2.5 px-4 py-2.5 text-sm transition-colors ${
+                          isActive('/events-calendar')
+                            ? 'bg-accent/30 text-foreground'
+                            : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
+                        }`}
+                      >
+                        <QuickPinButton pinned={navQuickTools.includes('events-calendar')} onToggle={() => toggleNavQuickTool('events-calendar')} label="All Public Events" />
+                        <CalendarDays className="h-4 w-4" />
+                        All Public Events
+                      </Link>
+                      <Link
+                        to="/coordinate-events"
+                        onClick={(e) => goToTool(e, '/coordinate-events')}
+                        className={`flex items-center gap-2.5 px-4 py-2.5 text-sm transition-colors ${
+                          isActive('/coordinate-events')
+                            ? 'bg-accent/30 text-foreground'
+                            : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
+                        }`}
+                      >
+                        <QuickPinButton pinned={navQuickTools.includes('coordinate-events')} onToggle={() => toggleNavQuickTool('coordinate-events')} label="Coordinate Events" />
+                        <CalendarDays className="h-4 w-4" />
+                        Coordinate Events
                       </Link>
                       <div className="border-t border-border my-1" />
                       <Link
@@ -1321,19 +1424,6 @@ export default function Layout() {
                         Distribute Messages
                         <ChevronRight className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                       </Link>
-                      <Link
-                        to="/coordinate-events"
-                        onClick={(e) => goToTool(e, '/coordinate-events')}
-                        className={`flex items-center gap-2.5 px-4 py-2.5 text-sm transition-colors ${
-                          isActive('/coordinate-events')
-                            ? 'bg-accent/30 text-foreground'
-                            : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
-                        }`}
-                      >
-                        <QuickPinButton pinned={navQuickTools.includes('coordinate-events')} onToggle={() => toggleNavQuickTool('coordinate-events')} label="Coordinate Events" />
-                        <CalendarDays className="h-4 w-4" />
-                        Coordinate Events
-                      </Link>
                       <div className="border-t border-border my-1" />
                       <Link
                         to="/guardian"
@@ -1348,9 +1438,7 @@ export default function Layout() {
                         <Shield className="h-4 w-4" />
                         Discord Guardian
                       </Link>
-                      {adminBlockPower && (
-                        <>
-                          <div className="border-t border-border my-1" />
+                      <div className="border-t border-border my-1" />
                           <Link
                             to="/admin/oversight"
                             onClick={() => setShowToolsMenu(false)}
@@ -1364,6 +1452,8 @@ export default function Layout() {
                             <Eye className="h-4 w-4" />
                             Platform Oversight
                           </Link>
+                      {adminBlockPower && (
+                        <>
                           <Link
                             to="/admin/users"
                             onClick={() => setShowToolsMenu(false)}
@@ -1378,6 +1468,21 @@ export default function Layout() {
                             User List
                           </Link>
                         </>
+                      )}
+                      {isAdmin && (
+                          <Link
+                            to="/admin/swarm-archive"
+                            onClick={() => setShowToolsMenu(false)}
+                            className={`flex items-center gap-2.5 px-4 py-2.5 text-sm transition-colors ${
+                              isActive('/admin/swarm-archive')
+                                ? 'bg-accent/30 text-foreground'
+                                : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
+                            }`}
+                          >
+                            <QuickPinButton pinned={navQuickTools.includes('admin-swarm-archive')} onToggle={() => toggleNavQuickTool('admin-swarm-archive')} label="Swarm Archive" />
+                            <Archive className="h-4 w-4" />
+                            Swarm Archive
+                          </Link>
                       )}
                       </div>
                       {toolsFlyout && TOOLS_MENU_FLYOUTS[toolsFlyout] && (
@@ -1437,7 +1542,12 @@ export default function Layout() {
                     aria-label="Assistance"
                     title="Assistance"
                   >
-                    <LayoutGrid className="h-3.5 w-3.5" />
+                    <span className="relative inline-flex">
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                      {hasOpenSupportRequests && (
+                        <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
+                      )}
+                    </span>
                     <span className={isCompactNav ? 'sr-only' : 'inline'}>Assistance</span>
                     <ChevronDown className={isCompactNav ? 'sr-only' : 'inline h-3.5 w-3.5'} />
                   </button>
@@ -1477,6 +1587,13 @@ export default function Layout() {
                             role="menuitem"
                             tabIndex={0}
                             onClick={() => {
+                              if (option.id === 'support' && hasOpenSupportRequests) {
+                                // Badged for admins: jump straight to the support request list.
+                                setActivePanel(null)
+                                setShowAssistanceMenu(false)
+                                navigate('/feedback?tab=support')
+                                return
+                              }
                               const nextPanel = isOpenPanel ? null : (option.id as Exclude<PanelId, null>)
                               if (nextPanel === 'commons' && location.pathname !== '/coordinate-events') {
                                 navigate('/coordinate-events')
@@ -1487,6 +1604,12 @@ export default function Layout() {
                             onKeyDown={(e) => {
                               if (e.key === 'Enter' || e.key === ' ') {
                                 e.preventDefault()
+                                if (option.id === 'support' && hasOpenSupportRequests) {
+                                  setActivePanel(null)
+                                  setShowAssistanceMenu(false)
+                                  navigate('/feedback?tab=support')
+                                  return
+                                }
                                 const nextPanel = isOpenPanel ? null : (option.id as Exclude<PanelId, null>)
                                 if (nextPanel === 'commons' && location.pathname !== '/coordinate-events') {
                                   navigate('/coordinate-events')
@@ -1500,7 +1623,12 @@ export default function Layout() {
                             }`}
                           >
                             <QuickPinButton pinned={navQuickTools.includes(option.id)} onToggle={() => toggleNavQuickTool(option.id)} label={option.label} className="mt-0.5 shrink-0" />
-                            <Icon className={`h-4 w-4 mt-0.5 shrink-0 ${option.iconClass}`} />
+                            <span className="relative mt-0.5 inline-flex shrink-0">
+                              <Icon className={`h-4 w-4 ${option.iconClass}`} />
+                              {option.id === 'support' && hasOpenSupportRequests && (
+                                <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
+                              )}
+                            </span>
                             <span className="flex flex-col">
                               <span className="font-medium">{option.label}</span>
                               <span className="text-xs text-muted-foreground">{option.description}</span>
@@ -1839,21 +1967,6 @@ export default function Layout() {
                 >
                   Home
                 </Link>
-                <Link
-                  to="/events-calendar"
-                  onClick={() => setShowMobileMenu(false)}
-                  className={`px-3 py-2.5 rounded-md text-sm font-medium transition-colors ${
-                    isActive('/events-calendar')
-                      ? 'bg-accent/30 text-foreground'
-                      : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5">
-                    <QuickPinButton pinned={navQuickTools.includes('events-calendar')} onToggle={() => toggleNavQuickTool('events-calendar')} label="All Public Events" className="shrink-0" />
-                    <CalendarDays className="w-4 h-4" />
-                    All Public Events
-                  </span>
-                </Link>
                 <div>
                   <div className="flex items-center gap-1">
                     <Link
@@ -1894,6 +2007,36 @@ export default function Layout() {
                     </div>
                   )}
                 </div>
+                <Link
+                  to="/events-calendar"
+                  onClick={() => setShowMobileMenu(false)}
+                  className={`px-3 py-2.5 rounded-md text-sm font-medium transition-colors ${
+                    isActive('/events-calendar')
+                      ? 'bg-accent/30 text-foreground'
+                      : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <QuickPinButton pinned={navQuickTools.includes('events-calendar')} onToggle={() => toggleNavQuickTool('events-calendar')} label="All Public Events" className="shrink-0" />
+                    <CalendarDays className="w-4 h-4" />
+                    All Public Events
+                  </span>
+                </Link>
+                <Link
+                  to="/coordinate-events"
+                  onClick={(e) => goToTool(e, '/coordinate-events')}
+                  className={`px-3 py-2.5 rounded-md text-sm font-medium transition-colors ${
+                    isActive('/coordinate-events')
+                      ? 'bg-accent/30 text-foreground'
+                      : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <QuickPinButton pinned={navQuickTools.includes('coordinate-events')} onToggle={() => toggleNavQuickTool('coordinate-events')} label="Coordinate Events" className="shrink-0" />
+                    <CalendarDays className="w-4 h-4" />
+                    Coordinate Events
+                  </span>
+                </Link>
                 <Link
                   to="/time-management"
                   onClick={() => setShowMobileMenu(false)}
@@ -1963,21 +2106,6 @@ export default function Layout() {
                     </div>
                   )}
                 </div>
-                <Link
-                  to="/coordinate-events"
-                  onClick={(e) => goToTool(e, '/coordinate-events')}
-                  className={`px-3 py-2.5 rounded-md text-sm font-medium transition-colors ${
-                    isActive('/coordinate-events')
-                      ? 'bg-accent/30 text-foreground'
-                      : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5">
-                    <QuickPinButton pinned={navQuickTools.includes('coordinate-events')} onToggle={() => toggleNavQuickTool('coordinate-events')} label="Coordinate Events" className="shrink-0" />
-                    <CalendarDays className="w-4 h-4" />
-                    Coordinate Events
-                  </span>
-                </Link>
                 <div>
                   <div className="flex items-center gap-1">
                     <Link
@@ -2041,7 +2169,6 @@ export default function Layout() {
                     Discord Guardian
                   </span>
                 </Link>
-                {adminBlockPower && (
                   <Link
                     to="/admin/oversight"
                     onClick={() => setShowMobileMenu(false)}
@@ -2057,7 +2184,6 @@ export default function Layout() {
                       Platform Oversight
                     </span>
                   </Link>
-                )}
                 {adminBlockPower && (
                   <Link
                     to="/admin/users"
@@ -2072,6 +2198,23 @@ export default function Layout() {
                       <QuickPinButton pinned={navQuickTools.includes('admin-users')} onToggle={() => toggleNavQuickTool('admin-users')} label="User List" className="shrink-0" />
                       <Users className="w-4 h-4" />
                       User List
+                    </span>
+                  </Link>
+                )}
+                {isAdmin && (
+                  <Link
+                    to="/admin/swarm-archive"
+                    onClick={() => setShowMobileMenu(false)}
+                    className={`px-3 py-2.5 rounded-md text-sm font-medium transition-colors ${
+                      isActive('/admin/swarm-archive')
+                          ? 'bg-accent/30 text-foreground'
+                        : 'text-muted-foreground hover:bg-accent/50 hover:text-accent-foreground'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <QuickPinButton pinned={navQuickTools.includes('admin-swarm-archive')} onToggle={() => toggleNavQuickTool('admin-swarm-archive')} label="Swarm Archive" className="shrink-0" />
+                      <Archive className="w-4 h-4" />
+                      Swarm Archive
                     </span>
                   </Link>
                 )}
@@ -2107,12 +2250,25 @@ export default function Layout() {
                         role="button"
                         tabIndex={0}
                         onClick={() => {
+                          if (option.id === 'support' && hasOpenSupportRequests) {
+                            // Badged for admins: jump straight to the support request list.
+                            setActivePanel(null)
+                            setShowMobileMenu(false)
+                            navigate('/feedback?tab=support')
+                            return
+                          }
                           setActivePanel(activePanel === option.id ? null : (option.id as Exclude<PanelId, null>))
                           setShowMobileMenu(false)
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault()
+                            if (option.id === 'support' && hasOpenSupportRequests) {
+                              setActivePanel(null)
+                              setShowMobileMenu(false)
+                              navigate('/feedback?tab=support')
+                              return
+                            }
                             setActivePanel(activePanel === option.id ? null : (option.id as Exclude<PanelId, null>))
                             setShowMobileMenu(false)
                           }
@@ -2124,7 +2280,12 @@ export default function Layout() {
                         }`}
                       >
                         <QuickPinButton pinned={navQuickTools.includes(option.id)} onToggle={() => toggleNavQuickTool(option.id)} label={option.label} className="shrink-0" />
-                        <Icon className={`w-4 h-4 ${option.iconClass}`} />
+                        <span className="relative inline-flex shrink-0">
+                          <Icon className={`w-4 h-4 ${option.iconClass}`} />
+                          {option.id === 'support' && hasOpenSupportRequests && (
+                            <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
+                          )}
+                        </span>
                         {option.label}
                       </div>
                     )
@@ -2308,6 +2469,7 @@ export default function Layout() {
         '/ai-chat',
         '/coordinate-events',
         '/events-calendar',
+        '/admin/oversight',
       ].includes(location.pathname)
         ? shouldLockViewportScroll
           ? 'flex-1 min-h-0 overflow-hidden'

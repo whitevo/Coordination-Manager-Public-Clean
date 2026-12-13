@@ -39,6 +39,21 @@
         }
       })()
     </script>
+    <style>
+      /* Pre-boot shell: hide crawler copy and show a themed spinner until React mounts. */
+      :where(html) { background-color: hsl(var(--background, 0 0% 100%)); }
+      :where(html.dark) { background-color: hsl(var(--background, 222.2 47.4% 10%)); }
+      #root > [data-discovery] { display: none; }
+      #boot-loader { display: flex; min-height: 100vh; align-items: center; justify-content: center; }
+      #boot-loader > span { width: 2rem; height: 2rem; border-radius: 9999px; border-bottom: 2px solid hsl(var(--primary, 150 60% 40%)); animation: boot-spin 1s linear infinite; }
+      @keyframes boot-spin { to { transform: rotate(360deg); } }
+    </style>
+    <noscript>
+      <style>
+        #root > [data-discovery] { display: block; }
+        #boot-loader { display: none; }
+      </style>
+    </noscript>
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <!-- discovery-head:start -->
@@ -48,6 +63,7 @@
   </head>
   <body>
     <div id="root">
+      <div id="boot-loader" aria-hidden="true"><span></span></div>
       <!-- discovery-body:start -->
       <!-- Public copy and links are generated here for non-JavaScript readers. -->
       <!-- discovery-body:end -->

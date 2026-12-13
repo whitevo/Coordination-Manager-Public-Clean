@@ -115,12 +115,22 @@ masters. Recurrence masters are deliberately conservative candidates; the
 client expands their actual occurrences. The response declares its window
 scope and does not present a window count as the global event revision.
 Global revision polling remains separate.
+Recurrence expansion starts at the same UTC midnight of the displayed local
+calendar date as event reads, extending by the visible day count. Converting
+local midnight via UTC date getters shifts positive-offset timezones into the
+previous day and incorrectly hides the last Sunday's occurrences. One-, two-,
+and four-week views use the same calendar-date boundary, including DST weeks.
 
 Only the observed window may reconcile membership. Other weeks, pending
 creates, queued offline writes, and protected local edits are retained.
 Per-query response ordering and per-entity observation counters prevent older
 overlapping reads from restoring newer observed deletions or overwriting newer
 rows. These counters are client ordering fences, not causal server versions.
+Local deletion tombstones do not expire while the page remains mounted for the
+same account. Every week read rejects those IDs, so widening to two or four
+weeks cannot re-expand a deleted recurrence master from a stale response.
+Failed deletions release their tombstones; account changes and page teardown
+clear them. New items use new IDs and remain unaffected.
 Failures retain usable events; stale/nonvisible failures cannot replace the
 visible week's error or loading state. Week-cache identities include the user
 and enabled sources; cached snapshots are not restored over current state.

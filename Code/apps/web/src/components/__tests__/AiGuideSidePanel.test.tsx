@@ -6,6 +6,7 @@ import { AiGuideSidePanel } from '../AiGuideSidePanel'
 import { apiClient } from '../../lib/api-client'
 
 const aiAssistantMock = vi.hoisted(() => ({ pageContext: null as unknown }))
+const authMock = vi.hoisted(() => ({ refreshProfile: vi.fn() }))
 
 vi.mock('../../lib/api-client', () => ({
   apiClient: { get: vi.fn().mockResolvedValue({ data: { available: true } }), post: vi.fn() },
@@ -15,6 +16,7 @@ vi.mock('../../contexts/AuthContext', () => ({
   useAuth: () => ({
     isAuthenticated: true,
     user: { themePreferences: null, roles: [] },
+    refreshProfile: authMock.refreshProfile,
   }),
 }))
 
@@ -94,6 +96,91 @@ describe('AiGuideSidePanel', () => {
     expect(vi.mocked(apiClient.post).mock.calls[0][1]).toMatchObject({ message: 'First message\n\n  keep this indent' })
   })
 
+  it('shows the configured model rather than a fixed default', async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({ data: { available: true, provider: 'openai', model: 'gpt-6-luna' } })
+    render(<MemoryRouter><AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} /></MemoryRouter>)
+    expect(await screen.findByText('OpenAI · gpt-6-luna')).toBeInTheDocument()
+  })
+
+  describe('approval-gated settings changes', () => {
+    const proposalResponse = {
+      data: {
+        handled: true,
+        message: 'Switch "Team sync" to Any Week',
+        proposal: { token: 'signed-token', title: 'Switch "Team sync" to Any Week', details: ['Change: Dates -> Any Week'] },
+        remaining: 9,
+        limit: 10,
+      },
+    }
+
+    function renderOnCalendar(onSubmit = vi.fn()) {
+      sessionStorage.clear()
+      aiAssistantMock.pageContext = { pageName: 'Availability Assistant', placeholder: 'Ask', suggestions: [], onSubmit }
+      render(
+        <MemoryRouter initialEntries={['/calendar/abc1234567']}>
+          <AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} />
+        </MemoryRouter>,
+      )
+      const input = screen.getByRole('textbox', { name: 'Message to AI' })
+      fireEvent.change(input, { target: { value: 'update calendar type to any week' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      return onSubmit
+    }
+
+    it('shows a proposal and changes the calendar only after approval', async () => {
+      const applied = vi.fn()
+      window.addEventListener('cm:ai-preference-applied', applied)
+      vi.mocked(apiClient.post).mockImplementation(async (url: string) => {
+        if (url === '/api/ai-chat/preference-actions/propose') return proposalResponse
+        if (url === '/api/ai-chat/preference-actions/apply') {
+          return { data: {
+            message: '"Team sync" now uses Any Week. Availability for 2 participants was converted to weekly times.',
+            applied: { type: 'set_calendar_type', calendarHash: 'abc1234567', anyWeek: true },
+          } }
+        }
+        throw new Error(`Unexpected POST ${url}`)
+      })
+      const onSubmit = renderOnCalendar()
+
+      expect(await screen.findByText(/Nothing is saved until you approve/)).toBeInTheDocument()
+      expect(apiClient.post).toHaveBeenCalledWith('/api/ai-chat/preference-actions/propose', expect.objectContaining({
+        message: 'update calendar type to any week',
+        calendarHash: 'abc1234567',
+      }))
+      expect(apiClient.post).not.toHaveBeenCalledWith('/api/ai-chat/preference-actions/apply', expect.anything())
+      expect(onSubmit).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Approve change' }))
+
+      expect(await screen.findByText(/now uses Any Week/)).toBeInTheDocument()
+      expect(apiClient.post).toHaveBeenCalledWith('/api/ai-chat/preference-actions/apply', { token: 'signed-token' })
+      expect(applied).toHaveBeenCalledOnce()
+      expect((applied.mock.calls[0][0] as CustomEvent).detail).toEqual({ type: 'set_calendar_type', calendarHash: 'abc1234567', anyWeek: true })
+      expect(screen.queryByRole('button', { name: 'Approve change' })).not.toBeInTheDocument()
+      window.removeEventListener('cm:ai-preference-applied', applied)
+    })
+
+    it('discards a proposal on Cancel without applying it', async () => {
+      vi.mocked(apiClient.post).mockResolvedValue(proposalResponse)
+      renderOnCalendar()
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+
+      expect(screen.getByText('Cancelled. Nothing was changed.')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Approve change' })).not.toBeInTheDocument()
+      expect(apiClient.post).toHaveBeenCalledTimes(1)
+    })
+
+    it("hands the message to the page's assistant when it is not a supported settings change", async () => {
+      vi.mocked(apiClient.post).mockResolvedValue({ data: { handled: false, quotaConsumed: false } })
+      const onSubmit = vi.fn().mockResolvedValue({ message: 'Page assistant reply' })
+      renderOnCalendar(onSubmit)
+
+      expect(await screen.findByText('Page assistant reply')).toBeInTheDocument()
+      expect(onSubmit).toHaveBeenCalledWith('update calendar type to any week', expect.any(Array))
+    })
+  })
+
   it('renders Markdown and bare URLs as safe external links', () => {
     render(
       <MemoryRouter>
@@ -104,6 +191,17 @@ describe('AiGuideSidePanel', () => {
     expect(screen.getByRole('link', { name: 'the guide' })).toHaveAttribute('href', 'https://example.com/guide')
     expect(screen.getByRole('link', { name: 'https://example.com/status' })).toHaveAttribute('href', 'https://example.com/status')
     expect(screen.getByRole('link', { name: 'the guide' })).toHaveAttribute('target', '_blank')
+  })
+
+  it('does not turn unsafe Markdown destinations into links', () => {
+    sessionStorage.setItem('cm-ai-guide-messages', JSON.stringify([{
+      role: 'assistant',
+      content: '[unsafe](//example.com) [script](javascript:alert(1))',
+      timestamp: new Date().toISOString(),
+    }]))
+    render(<MemoryRouter><AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} /></MemoryRouter>)
+    expect(screen.queryByRole('link', { name: 'unsafe' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'script' })).not.toBeInTheDocument()
   })
 
   it('opens the AI feedback list from the header shortcut', () => {
@@ -119,6 +217,132 @@ describe('AiGuideSidePanel', () => {
 
     expect(onClose).toHaveBeenCalledOnce()
     expect(screen.getByTestId('current-path')).toHaveTextContent('/feedback?tab=ai')
+  })
+
+  it('renders page controls inline and links hover, focus and activation to the original', async () => {
+    sessionStorage.clear()
+    const originalClick = vi.fn()
+    const importClick = vi.fn()
+    const createClick = vi.fn()
+    vi.mocked(apiClient.post).mockResolvedValue({
+      data: { message: 'Open [GUIDE:networks]. If missing, use [GUIDE:import-events] or [GUIDE:create-event]. Find a meeting in [GUIDE:event-calendar].' },
+    })
+    render(
+      <MemoryRouter initialEntries={['/coordinate-events']}>
+        <button data-ai-guide-target="networks" onClick={originalClick}>Original Networks</button>
+        <button data-ai-guide-target="import-events" onClick={importClick}>Original Import</button>
+        <button data-ai-guide-target="create-event" onClick={createClick}>Original Create Event</button>
+        <div data-ai-guide-target="event-calendar" tabIndex={-1}>Original calendar</div>
+        <AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} />
+      </MemoryRouter>,
+    )
+    fireEvent.change(screen.getByRole('textbox', { name: 'Message to AI' }), { target: { value: 'Add a network to the public list' } })
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Message to AI' }), { key: 'Enter' })
+    const networks = await screen.findByRole('button', { name: 'Networks' })
+    expect(apiClient.post).toHaveBeenCalledWith('/api/ai-chat', expect.objectContaining({ guidePage: 'coordinate-events' }))
+    const original = screen.getByRole('button', { name: 'Original Networks' })
+    fireEvent.mouseEnter(networks)
+    expect(networks.parentElement).toHaveClass('bg-feature-ai-subtle', 'ring-feature-ai')
+    expect(original).toHaveClass('ring-feature-ai', 'bg-feature-ai-subtle!')
+    fireEvent.mouseLeave(networks)
+    expect(networks.parentElement).not.toHaveClass('bg-feature-ai-subtle')
+    expect(original).not.toHaveClass('ring-feature-ai')
+    fireEvent.focus(networks)
+    expect(original).toHaveClass('ring-feature-ai')
+    fireEvent.blur(networks)
+    expect(original).not.toHaveClass('ring-feature-ai')
+    fireEvent.click(networks)
+    expect(originalClick).toHaveBeenCalledOnce()
+
+    const importButton = screen.getByRole('button', { name: 'Import' })
+    const originalImport = screen.getByRole('button', { name: 'Original Import' })
+    fireEvent.mouseEnter(importButton)
+    expect(importButton.parentElement).toHaveClass('bg-feature-ai-subtle')
+    expect(originalImport).toHaveClass('bg-feature-ai-subtle!', 'ring-feature-ai')
+    fireEvent.mouseLeave(importButton)
+    expect(originalImport).not.toHaveClass('ring-feature-ai')
+    fireEvent.click(importButton)
+    expect(importClick).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Event' }))
+    expect(createClick).toHaveBeenCalledOnce()
+
+    const calendar = screen.getByText('Original calendar')
+    const calendarButton = screen.getByRole('button', { name: 'Event calendar' })
+    fireEvent.mouseEnter(calendarButton)
+    expect(calendarButton.parentElement).toHaveClass('bg-feature-ai-subtle')
+    expect(calendar).toHaveClass('ring-feature-ai', 'bg-feature-ai-subtle!')
+    fireEvent.mouseLeave(calendarButton)
+    expect(calendar).not.toHaveClass('ring-feature-ai')
+    fireEvent.click(calendarButton)
+    expect(calendar).toHaveFocus()
+  })
+
+  it('reports unavailable and unknown targets instead of invoking another control', async () => {
+    sessionStorage.setItem('cm-ai-guide-messages', JSON.stringify([{
+      role: 'assistant',
+      content: '[GUIDE:publish-network-events] [GUIDE:invented]',
+      guidePath: '/coordinate-events',
+      timestamp: new Date().toISOString(),
+    }]))
+    render(
+      <MemoryRouter initialEntries={['/coordinate-events']}>
+        <AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} />
+      </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Make Network Events Public' }))
+    expect(await screen.findByText(/Make Network Events Public is not available right now/)).toBeInTheDocument()
+    expect(screen.getByText('[Guidance control unavailable on this page]')).toBeInTheDocument()
+  })
+
+  it('does not activate a disabled page control', async () => {
+    sessionStorage.setItem('cm-ai-guide-messages', JSON.stringify([{
+      role: 'assistant', content: '[GUIDE:import-events]', guidePath: '/coordinate-events', timestamp: new Date().toISOString(),
+    }]))
+    const originalClick = vi.fn()
+    render(
+      <MemoryRouter initialEntries={['/coordinate-events']}>
+        <button data-ai-guide-target="import-events" disabled onClick={originalClick}>Original Import</button>
+        <AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} />
+      </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+    expect(await screen.findByText(/Import is not available right now/)).toBeInTheDocument()
+    expect(originalClick).not.toHaveBeenCalled()
+  })
+
+  it('closes the side panel on a phone after activating a page control', () => {
+    vi.stubGlobal('innerWidth', 390)
+    try {
+      sessionStorage.setItem('cm-ai-guide-messages', JSON.stringify([{
+        role: 'assistant', content: '[GUIDE:networks]', guidePath: '/coordinate-events', timestamp: new Date().toISOString(),
+      }]))
+      const onClose = vi.fn()
+      const originalClick = vi.fn()
+      render(
+        <MemoryRouter initialEntries={['/coordinate-events']}>
+          <button data-ai-guide-target="networks" onClick={originalClick}>Original Tools</button>
+          <AiGuideSidePanel isOpen onClose={onClose} onPanelChange={vi.fn()} />
+        </MemoryRouter>,
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Tools' }))
+      expect(originalClick).toHaveBeenCalledOnce()
+      expect(onClose).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not execute a stored control after navigating to a different page', () => {
+    sessionStorage.setItem('cm-ai-guide-messages', JSON.stringify([{
+      role: 'assistant', content: '[GUIDE:networks]', guidePath: '/coordinate-events', timestamp: new Date().toISOString(),
+    }]))
+    render(
+      <MemoryRouter initialEntries={['/settings']}>
+        <AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('[Guidance control unavailable on this page]')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Networks' })).not.toBeInTheDocument()
   })
 
   it('retries once with evaluation feedback when the page reports the change did not land', async () => {
@@ -176,5 +400,40 @@ describe('AiGuideSidePanel', () => {
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2))
     expect(await screen.findByText(/Not completed -- the self-check found/)).toBeInTheDocument()
+  })
+
+  it('sends a sendPrompt CTA as a follow-up message instead of navigating', async () => {
+    sessionStorage.clear()
+    const onSubmit = vi.fn()
+      .mockResolvedValueOnce({
+        message: 'Approval needed -- nothing is saved yet.',
+        action: 'none',
+        ctas: [
+          { label: 'Approve and create', sendPrompt: 'Approve: create the proposed time item' },
+          { label: 'Cancel', sendPrompt: 'Cancel: discard the proposed time item' },
+        ],
+      })
+      .mockResolvedValueOnce({
+        message: 'Created time item "Zoom Office Hours".',
+        action: 'configure_time_management',
+      })
+    aiAssistantMock.pageContext = { pageName: 'Time Management Assistant', suggestions: [], placeholder: 'Ask', onSubmit }
+
+    render(
+      <MemoryRouter initialEntries={['/time-management']}>
+        <AiGuideSidePanel isOpen onClose={vi.fn()} onPanelChange={vi.fn()} />
+        <CurrentPath />
+      </MemoryRouter>,
+    )
+
+    fireEvent.change(screen.getByPlaceholderText('Ask'), { target: { value: 'add a time item Thursday 4pm' } })
+    fireEvent.keyDown(screen.getByPlaceholderText('Ask'), { key: 'Enter' })
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve and create' }))
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2))
+    expect(onSubmit.mock.calls[1][0]).toBe('Approve: create the proposed time item')
+    expect(await screen.findByText(/Created time item "Zoom Office Hours"\./)).toBeInTheDocument()
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/time-management')
   })
 })

@@ -241,6 +241,31 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
   }
 })
 
+// ─── GET /api/feedback/support/open-count — Open support request count ────────
+// Lightweight poll target for the nav badge. Admin-only data: non-admins always
+// receive { count: 0 } so the frontend can poll without error noise.
+
+router.get('/support/open-count', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    if (!hasRole(req, 'admin')) {
+      return res.json({ count: 0 })
+    }
+
+    const { count, error } = await supabaseAdmin
+      .from('feedback')
+      .select('id', { count: 'exact', head: true })
+      .eq('category', 'support')
+      .eq('status', 'open')
+
+    if (error) throw error
+
+    res.json({ count: count || 0 })
+  } catch (err) {
+    console.error('Feedback support open-count error:', err instanceof Error ? err.message : err)
+    res.status(500).json({ error: safeErrorMessage(err) })
+  }
+})
+
 // ─── POST /api/feedback — Submit feedback from web ────────────────────────────
 
 router.post('/', async (req: AuthenticatedRequest, res: Response) => {

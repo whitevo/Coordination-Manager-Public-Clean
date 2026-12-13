@@ -7,7 +7,7 @@ import { Button } from '../components/ui'
 import { useAuth } from '../contexts/AuthContext'
 import { getPrimaryTimezone, formatTimeOnlyInTimezone, formatDateInTimezone } from '../lib/timezone-data'
 import { isCalendarArchived, selectHomePageCalendars } from '../lib/calendar-listing'
-import { ensureUTC, expandRecurringPublicEvents, PublicEvent } from '../lib/recurrence'
+import { ensureUTC, expandRecurringPublicEvents, getPublicEventShareId, PublicEvent } from '../lib/recurrence'
 import { SITE_TAGLINE } from '../../../../shared/site-discovery'
 
 // ─── Scroll-reveal hook ──────────────────────────────────────
@@ -494,7 +494,7 @@ export default function HomePage() {
               const start = new Date(ev.start_time)
               const end = new Date(ev.end_time)
               const tz = getPrimaryTimezone()
-              const meetingId = ev.id.replace(/__occ__.*$/, '').replace(/^coord_/, '')
+              const meetingId = getPublicEventShareId(ev)
               const eventDestination = `/meeting/${meetingId}`
               return (
                 <RevealSection key={ev.id} delay={i * 100}>

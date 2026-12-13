@@ -17,6 +17,7 @@ import {
   storeSetupToken,
   isSetupAccessible,
   shouldTakeOverHome,
+  getRequiredDatabaseKeys,
   type SetupStatus,
 } from '../setup-api'
 
@@ -51,6 +52,24 @@ describe('setup token storage', () => {
     storeSetupToken('')
     expect(getStoredSetupToken()).toBe('')
     expect(localStorage.getItem('cm_setup_token')).toBeNull()
+  })
+})
+
+describe('getRequiredDatabaseKeys', () => {
+  it.each(['development', 'test', ''])('requires only the local secret key for %s', environment => {
+    expect(getRequiredDatabaseKeys(environment)).toEqual([
+      'SUPABASE_URL',
+      'SUPABASE_KEY',
+      'SUPABASE_SECRET_KEY_LOCALHOST',
+    ])
+  })
+
+  it('requires only the production secret key in production', () => {
+    expect(getRequiredDatabaseKeys('production')).toEqual([
+      'SUPABASE_URL',
+      'SUPABASE_KEY',
+      'SUPABASE_SECRET_KEY_PRODUCTION',
+    ])
   })
 })
 

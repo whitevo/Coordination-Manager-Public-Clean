@@ -7,9 +7,9 @@ import { installDefaultApiMocks, installEditorDomPolyfills, mockDedupedGet, mock
 import TimeManagementPage from '../TimeManagementPage'
 import { apiClient } from '../../lib/api-client'
 
-function pointer(target: HTMLElement | Window, type: string, clientY = 260, pointerId = 1) {
+function pointer(target: HTMLElement | Window, type: string, clientY = 260, pointerId = 1, clientX = 100) {
   const event = new Event(type, { bubbles: true, cancelable: true })
-  Object.assign(event, { pointerId, pointerType: 'touch', isPrimary: pointerId === 1, clientX: 100, clientY })
+  Object.assign(event, { pointerId, pointerType: 'touch', isPrimary: pointerId === 1, clientX, clientY })
   fireEvent(target, event)
 }
 
@@ -96,6 +96,38 @@ describe('Time Management touch selection', () => {
     fireEvent.contextMenu(screen.getAllByText('Move source 0')[0], { clientX: 100, clientY: 100 })
     fireEvent.click(screen.getByRole('menuitem', { name: /Move Item/ }))
   }
+
+  it('selects overlapping items after a multi-day touch drag on a phone', async () => {
+    installMoveEvents()
+    const { column } = await openGrid('Move source 0')
+    const second = screen.getByTestId('calendar-day-column-1')
+    vi.spyOn(second, 'getBoundingClientRect').mockReturnValue({
+      x: 200, y: 0, top: 0, left: 200, right: 400, bottom: 1248, width: 200, height: 1248, toJSON: () => ({}),
+    })
+    pointer(column, 'pointerdown', 130)
+    advanceHold()
+    pointer(window, 'pointermove', 156, 1, 280)
+    expect(screen.queryByTestId('selection-day-segment-1')).not.toBeInTheDocument()
+    pointer(window, 'pointermove', 156, 1, 281)
+    expect(screen.getByTestId('selection-day-segment-1')).toBeInTheDocument()
+    pointer(window, 'pointerup', 156, 1, 281)
+
+    const editor = screen.getByTestId('full-editor-overlay')
+    fireEvent.click(within(editor).getByRole('button', { name: 'Select Overlapping Items' }))
+    expect(screen.queryByTestId('full-editor-overlay')).not.toBeInTheDocument()
+    for (const title of ['Move source 0', 'Move source 1']) {
+      expect(screen.getAllByText(title)[0].closest('[data-time-management-item="true"]')).toHaveAttribute('data-multi-selected', 'true')
+    }
+  })
+
+  it('shows when no items overlap a phone selection', async () => {
+    const { column } = await openGrid()
+    pointer(column, 'pointerdown')
+    pointer(window, 'pointerup')
+    const editor = screen.getByTestId('full-editor-overlay')
+    fireEvent.click(within(editor).getByRole('button', { name: 'Select Overlapping Items' }))
+    expect(within(editor).getByText('No time items overlap this selection.')).toHaveAttribute('role', 'status')
+  })
 
   it('clears untitled selections from the grid without saving or discarding manual draft text', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1400 })

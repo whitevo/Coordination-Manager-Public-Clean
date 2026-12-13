@@ -5,6 +5,17 @@
  * - Outlook Calendar deeplink helpers
  * - Safe URL validation for user-provided links
  */
+import { addDays, format, getDay, isValid, parse, startOfWeek } from 'date-fns'
+
+/** Project a UTC grid cell onto the same weekday of another week. */
+export function mapCellIdToWeek(cellId: string, referenceDate: Date): string {
+  const [date, time] = cellId.split('_')
+  const cellDate = parse(date, 'yyyy-MM-dd', new Date())
+  if (!time || !isValid(cellDate) || !isValid(referenceDate)) return cellId
+  const weekStart = startOfWeek(referenceDate, { weekStartsOn: 1 })
+  const dayOffset = (getDay(cellDate) + 6) % 7
+  return `${format(addDays(weekStart, dayOffset), 'yyyy-MM-dd')}_${time}`
+}
 
 /** Returns true if the URL uses a safe scheme (http or https). Rejects javascript:, data:, etc. */
 export function isSafeUrl(url: string | null | undefined): boolean {

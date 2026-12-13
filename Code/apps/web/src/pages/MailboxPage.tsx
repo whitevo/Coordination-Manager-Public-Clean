@@ -39,6 +39,8 @@ import {
 } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 import { apiClient, dedupedGet } from '../lib/api-client'
+import { readLinkedMailboxMessageId } from '@/lib/mailbox-links'
+import { readableForegroundFor } from '@/lib/contrast'
 import MailboxReplyFeedback from '@/components/mailbox-reply-feedback'
 import { getSessionCacheValue, isSessionCacheFresh, setSessionCacheValue } from '../lib/session-data-cache'
 import { buildOutlookCalendarUrl, downloadICSFile } from '../lib/calendar-utils'
@@ -47,12 +49,10 @@ import { getMailboxPullStep } from '../lib/mailbox-pull-slider'
 import { recoverGmailPlainTextAlternative, splitQuotedBody } from '@/lib/mailbox-quote'
 import { buildSystemSortId, isMessageVisible, sortMailboxMessages, type MailboxSortState } from './mailbox-sort'
 import {
-  MAILBOX_DEFAULT_FILTER_ID,
   MAILBOX_FILTERS_STATE_KEY_PREFIX,
   MAILBOX_MAX_FILTERS,
   MAILBOX_PRIMARY_FILTER_KEY_PREFIX,
   buildCustomMailboxFilter,
-  buildDefaultMailboxFilterState,
   canCreateMailboxFilter,
   canDeleteMailboxFilter,
   hasStoredMailboxFilterState,
@@ -62,6 +62,7 @@ import {
   parseMailboxFilterState,
   readMailboxFilterState,
   readMailboxPrimaryFilterId,
+  restoreMailboxShowAllFilter,
   resolveActiveSortState,
   resolveEffectiveTagModes,
   writeMailboxFilterState,
@@ -93,20 +94,21 @@ import {
   type CalendarDeliveryTarget,
 } from './mailbox-calendar-delivery'
 import { createPendingTrashOverlay } from './mailbox-pending-trash'
+import { normalizeMailboxTags, type MailboxTagItem } from './mailbox-tags'
+import {
+  buildThreadAdvanceAnchor,
+  pickNextMessageAfterRemoval,
+  selectThreadPrefetchCandidates,
+  type ThreadAdvanceAnchor,
+} from './mailbox-thread-advance'
 import {
   buildDefaultMailboxNotificationRulesState,
-  buildMailboxNotificationFlagKey,
   NAV_QUICK_TOOLS_CHANGED_EVENT,
   parseMailboxNotificationRulesState,
   readIsMailboxPinnedToQuickMenu,
   MAILBOX_REMOTE_NEW_MAIL_EVENT,
-  readMailboxNotificationEligibility,
   readMailboxNotificationRulesState,
   requestPinMailboxToQuickMenu,
-  resolveEffectiveNotifyModes,
-  shouldNotifyForMessage,
-  writeMailboxNotificationEligibility,
-  writeMailboxNotificationFlag,
   writeMailboxNotificationRulesState,
   type MailboxNotificationRulesState,
 } from './mailbox-notifications'
@@ -157,6 +159,13 @@ import { buildAiEvaluation, isMutationRequest, type AiEvaluation, type AiRetryRe
 import { LeftPanelPortal, RightPanelPortal } from '../contexts/LayoutContext'
 import { useMobileNavigationPanelDismiss } from '../hooks/use-mobile-navigation-panel-dismiss'
 import { AddToCalendarShell } from '../components/AddToCalendarShell'
+import { useToast } from '@/components/Toast'
+import { MailboxTimeItemSettingsEditor } from '@/components/mailbox-time-item-settings-editor'
+import {
+  defaultMailboxTimeItemSettings,
+  readMailTimeItemActions,
+  type MailTimeItemAction,
+} from './mailbox-time-item'
 import { Dialog } from '../components/ui/Dialog'
 import { Button } from '../components/ui/Button'
 import { IconButton } from '../components/ui/IconButton'
@@ -259,6 +268,7 @@ interface MailThread {
 
 interface ThreadMessage {
   id: string
+  account_id?: string
   provider_message_id?: string | null
   subject: string | null
   from_email: string | null
@@ -293,13 +303,6 @@ interface PendingSentReply {
   message: ThreadMessage
   knownMessageIds: Set<string>
   importedMessage?: ThreadMessage
-}
-
-interface MailboxTagItem {
-  id: string
-  label: string
-  color: string
-  sort_order: number
 }
 
 interface MailAttachmentSummary {
@@ -641,8 +644,22 @@ function normalizeMessageList(raw: unknown): MailMessage[] {
 }
 const MESSAGE_PRIORITY_SORT_LOAD_LIMIT = 1000
 const MAILBOX_THREAD_CACHE_MAX = 60
-const MAILBOX_THREAD_PREFETCH_LIMIT = 6
+const MAILBOX_THREAD_PREFETCH_LIMIT = 4
 const MAILBOX_THREAD_PREFETCH_DELAY_MS = 400
+// Thread Viewer opens go through /messages/:id/thread (user threading options apply), so its cache
+// entries are keyed by the opened message, separate from raw provider-thread entries.
+const messageThreadCacheKey = (messageId: string) => `msg:${messageId}`
+
+// Lets background prefetches yield to rendering and input instead of competing with them.
+function waitForBrowserIdle(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(() => resolve(), { timeout: 1000 })
+    } else {
+      window.setTimeout(resolve, 50)
+    }
+  })
+}
 const MAILBOX_INBOX_WIDTH_DEFAULT_RATIO = 0.25
 const MAILBOX_INBOX_WIDTH_MIN_RATIO = 0.18
 const MAILBOX_INBOX_WIDTH_MAX_RATIO = 0.45
@@ -888,6 +905,14 @@ function parseSettingsTab(value: string | null): SettingsTab {
     return value
   }
   return 'accounts'
+}
+
+// Thread-grouping questions get a CTA that deep-links to the Thread View
+// settings (?open=threadView), so the user can fix the day windows directly.
+function isThreadGroupingQuestion(message: string): boolean {
+  const lower = message.toLowerCase()
+  return /\bthreads?\b/.test(lower)
+    && /\b(group|groups|grouped|grouping|split|splits|breaks?|broke|broken|separate[sd]?|merge[sd]?|combine[sd]?|same|different)\b/.test(lower)
 }
 
 function readPersistedSettingsTab(storageKey: string): SettingsTab {
@@ -1648,6 +1673,19 @@ export default function MailboxPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const activeTab = parseMainTab(searchParams.get('tab'))
   const activeSettingsTab = parseSettingsTab(searchParams.get('settings'))
+  const linkedMessageParam = searchParams.get('message')
+  const linkedMessageId = searchParams.getAll('message').length === 1
+    ? readLinkedMailboxMessageId(linkedMessageParam)
+    : null
+  const linkedMessageIdRef = useRef(linkedMessageId)
+  linkedMessageIdRef.current = linkedMessageId
+  const clearLinkedEmail = () => {
+    if (!searchParams.has('message')) return
+    linkedMessageIdRef.current = null
+    const next = new URLSearchParams(searchParams)
+    next.delete('message')
+    setSearchParams(next, { replace: true })
+  }
 
   // Cross-navigation cache: lets the inbox repaint instantly when the user
   // comes back from another page (e.g. Time Management) instead of showing the
@@ -1674,6 +1712,7 @@ export default function MailboxPage() {
   const [isLoading, setIsLoading] = useState(() => !hadFreshCachedMailboxAtMountRef.current)
   const [isEnriching, setIsEnriching] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [actionErrorAccounts, setActionErrorAccounts] = useState<{ message: string; accountIds: string[] } | null>(null)
   const mailboxPreferenceSnapshotsRef = useRef(new Map<string, string>())
   const saveMailboxPreference = useCallback(async (path: string, payload: Record<string, unknown>) => {
     const snapshot = JSON.stringify(payload)
@@ -1900,6 +1939,12 @@ export default function MailboxPage() {
   const [editingTagId, setEditingTagId] = useState<string | null>(null)
   const [editingTagLabel, setEditingTagLabel] = useState('')
   const [editingTagColor, setEditingTagColor] = useState(MAILBOX_TAG_DEFAULT_COLOR)
+  const [editingTagTimeItem, setEditingTagTimeItem] = useState(defaultMailboxTimeItemSettings)
+  const [pendingTimeItems, setPendingTimeItems] = useState<Set<string>>(() => new Set())
+  const pendingTimeItemsRef = useRef(new Set<string>())
+  const [timeItemActions, setTimeItemActions] = useState<MailTimeItemAction[]>([])
+  const completedTimeItemKeysRef = useRef(new Set<string>())
+  const { showToast } = useToast()
   const [tagsSaving, setTagsSaving] = useState(false)
   const [tagPickerScope, setTagPickerScope] = useState<'message' | 'thread'>('message')
   // Tag ids kept mounted (visually fading out) after being unchecked, keyed by message id.
@@ -2439,6 +2484,10 @@ export default function MailboxPage() {
   const attachmentPreviewCacheRef = useRef(new Map<string, string>())
   const attachmentHoverTimeoutRef = useRef<number | null>(null)
   const selectTopThreadAfterTrashRef = useRef(false)
+  const threadAdvanceAnchorRef = useRef<ThreadAdvanceAnchor | null>(null)
+  const advanceSeqRef = useRef(0)
+  // True from the moment the open email is removed until the next one is shown (or none remains).
+  const [advancingAfterRemoval, setAdvancingAfterRemoval] = useState(false)
   // Trash/restore flags the server has not persisted yet; stale reads must not overwrite them.
   const pendingTrashRef = useRef(createPendingTrashOverlay())
   // Rows that already played the trash/junk/archive exit (id -> expiry ms). The filter effect must
@@ -2458,7 +2507,12 @@ export default function MailboxPage() {
 
   const [hydratedPanelVisibilityKey, setHydratedPanelVisibilityKey] = useState<string | null>(null)
   const [hydratedFiltersKey, setHydratedFiltersKey] = useState<string | null>(null)
+  const sortStorageKey = useMemo(() => {
+    const userKey = user?.id || 'guest'
+    return `${MAILBOX_FILTERS_STATE_KEY_PREFIX}${userKey}`
+  }, [user?.id])
   const [hydratedFilterRulesKey, setHydratedFilterRulesKey] = useState<string | null>(null)
+  const pendingShowAllRecoveryRef = useRef(false)
 
   const [aiAccess, setAiAccess] = useState<MailboxAiAccessConfig>(DEFAULT_MAILBOX_AI_ACCESS)
   const aiAccessHydratedRef = useRef(false)
@@ -2504,34 +2558,20 @@ export default function MailboxPage() {
   }, [])
 
   const selectCustomFilter = useCallback((filterId: string) => {
+    pendingShowAllRecoveryRef.current = false
     setFilterState((prev) => ({ ...prev, activeFilterId: filterId }))
     triggerAdditionalFiltersHighlight()
   }, [triggerAdditionalFiltersHighlight])
 
   const selectShowAllFilter = useCallback(() => {
-    const defaultFilter = buildDefaultMailboxFilterState(mailboxTags.map((tag) => tag.id)).filters[0]
-
-    setFilterState((prev) => {
-      const filters = [...prev.filters]
-      const defaultFilterIndex = filters.findIndex((filter) => filter.id === MAILBOX_DEFAULT_FILTER_ID)
-
-      if (defaultFilterIndex === -1) {
-        if (filters.length >= MAILBOX_MAX_FILTERS) {
-          let removableIndex = filters.length - 1
-          while (removableIndex >= 0 && filters[removableIndex].id === primaryFilterId) {
-            removableIndex -= 1
-          }
-          if (removableIndex >= 0) filters.splice(removableIndex, 1)
-        }
-        filters.unshift(defaultFilter)
-      } else if (filters[defaultFilterIndex].name !== defaultFilter.name) {
-        filters[defaultFilterIndex] = defaultFilter
-      }
-
-      return { filters, activeFilterId: MAILBOX_DEFAULT_FILTER_ID }
-    })
+    pendingShowAllRecoveryRef.current = hydratedFilterRulesKey !== sortStorageKey
+    setFilterState((state) => restoreMailboxShowAllFilter({
+      state,
+      userTagIds: mailboxTags.map((tag) => tag.id),
+      primaryFilterId,
+    }))
     triggerAdditionalFiltersHighlight()
-  }, [mailboxTags, primaryFilterId, triggerAdditionalFiltersHighlight])
+  }, [hydratedFilterRulesKey, mailboxTags, primaryFilterId, sortStorageKey, triggerAdditionalFiltersHighlight])
 
   const updateCustomFilterSort = useCallback((filterId: string, sort: MailboxSortState) => {
     setFilterState((prev) => ({
@@ -2550,6 +2590,7 @@ export default function MailboxPage() {
   }, [])
 
   const makeFilterPrimary = useCallback((filterId: string) => {
+    pendingShowAllRecoveryRef.current = false
     setPrimaryFilterId(filterId)
     setFilterState((prev) => makeMailboxFilterPrimary(prev, filterId))
     triggerAdditionalFiltersHighlight()
@@ -2731,11 +2772,6 @@ export default function MailboxPage() {
     return `${MAILBOX_FILTERS_STORAGE_KEY_PREFIX}${userKey}`
   }, [user?.id])
 
-  const sortStorageKey = useMemo(() => {
-    const userKey = user?.id || 'guest'
-    return `${MAILBOX_FILTERS_STATE_KEY_PREFIX}${userKey}`
-  }, [user?.id])
-
   const primaryFilterStorageKey = useMemo(() => {
     const userKey = user?.id || 'guest'
     return `${MAILBOX_PRIMARY_FILTER_KEY_PREFIX}${userKey}`
@@ -2756,11 +2792,6 @@ export default function MailboxPage() {
     return `${MAILBOX_MANUAL_QUICK_SYNC_ATTEMPTS_KEY_PREFIX}${userKey}`
   }, [user?.id])
 
-  const notificationSeenIdsUserKey = useMemo(() => user?.id || 'guest', [user?.id])
-  const notificationFlagStorageKey = useMemo(
-    () => buildMailboxNotificationFlagKey(notificationSeenIdsUserKey),
-    [notificationSeenIdsUserKey]
-  )
 
   const clampInboxPanelRatio = useCallback((ratio: number, containerWidthPx: number) => {
     if (!Number.isFinite(ratio)) return MAILBOX_INBOX_WIDTH_DEFAULT_RATIO
@@ -3061,7 +3092,16 @@ export default function MailboxPage() {
         ? localState.activeFilterId
         : sharedState.filters[0]?.id ?? null)
       setPrimaryFilterId(primaryId)
-      setFilterState({ ...sharedState, activeFilterId: primaryId })
+      // A late preference response must not undo an explicit empty-inbox recovery.
+      const nextState = { ...sharedState, activeFilterId: primaryId }
+      setFilterState(pendingShowAllRecoveryRef.current
+        ? restoreMailboxShowAllFilter({
+            state: nextState,
+            userTagIds: sortableUserTagIds,
+            primaryFilterId: primaryId,
+          })
+        : nextState)
+      pendingShowAllRecoveryRef.current = false
       setHydratedFilterRulesKey(sortStorageKey)
     }
 
@@ -3842,41 +3882,6 @@ export default function MailboxPage() {
     }
   }, [isMailboxPinnedToQuickMenu, notificationRulesState.enabled])
 
-  useEffect(() => {
-    // The badge is a single on/off dot (not one notification per message), so there is no "spam"
-    // risk in flagging it the moment rules are enabled against an existing inbox -- only messages
-    // that are not already recorded as eligible (new arrivals, or a state change such as being
-    // marked unread again) flip it on. Conversely, once nothing currently loaded still qualifies
-    // (e.g. the one unread notify-worthy message was just opened and marked read), the badge clears
-    // -- merely visiting the inbox is not enough, since the badge should reflect real outstanding mail.
-    if (hydratedNotificationRulesKey !== notificationRulesStorageKey) return
-    if (!notificationRulesState.enabled) {
-      writeMailboxNotificationFlag(notificationFlagStorageKey, false)
-      return
-    }
-    if (messages.length === 0) return
-
-    const previousEligibility = readMailboxNotificationEligibility(notificationSeenIdsUserKey)
-    const modes = resolveEffectiveNotifyModes(notificationRulesState)
-    let hasNewNotifiable = false
-    const nextEligibility = new Map(previousEligibility)
-
-    for (const message of messages) {
-      const eligible = shouldNotifyForMessage(message, modes, isMessageJunk)
-      const wasEligible = previousEligibility.get(message.id) === true
-      if (eligible && !wasEligible) hasNewNotifiable = true
-      nextEligibility.set(message.id, eligible)
-    }
-
-    writeMailboxNotificationEligibility(notificationSeenIdsUserKey, nextEligibility)
-
-    if (hasNewNotifiable) {
-      writeMailboxNotificationFlag(notificationFlagStorageKey, true)
-    } else if (!messages.some((message) => nextEligibility.get(message.id) === true)) {
-      writeMailboxNotificationFlag(notificationFlagStorageKey, false)
-    }
-  }, [hydratedNotificationRulesKey, messages, notificationRulesState, notificationRulesStorageKey, notificationSeenIdsUserKey, notificationFlagStorageKey, isMessageJunk])
-
   const canRenderMessageHtml = useCallback(
     (message: ThreadMessage) => {
       if (!message.body_html_sanitized) return false
@@ -4001,18 +4006,19 @@ export default function MailboxPage() {
   }, [threadScrollRequest, selectedThreadLoading, threadMessages, isMobileMailboxLayout, mobileMailboxScreen])
 
   useEffect(() => {
-    if (filteredMessages.length === 0 && selectedThread) {
+    if (filteredMessages.length === 0 && selectedThread && !linkedMessageId) {
       setThreadMessages([])
       setSelectedThread(null)
       selectedThreadIdRef.current = null
       if (!isMobileMailboxLayout) setActiveDraft(null)
     }
-  }, [filteredMessages.length, selectedThread, isMobileMailboxLayout])
+  }, [filteredMessages.length, selectedThread, isMobileMailboxLayout, linkedMessageId])
 
   const setTabInUrl = useCallback(
     (tab: MainTab, settingsTab?: SettingsTab) => {
       const next = new URLSearchParams(searchParams)
       next.set('tab', tab)
+      next.delete('message')
       if (tab === 'settings') {
         const nextSettingsTab = settingsTab || readPersistedSettingsTab(settingsTabStorageKey)
         next.set('settings', nextSettingsTab)
@@ -4030,6 +4036,7 @@ export default function MailboxPage() {
   )
 
   const returnToMobileMailboxList = () => {
+    clearLinkedEmail()
     // Ignore pending reader loads without discarding the selected thread or unsaved draft.
     openThreadRequestSeqRef.current += 1
     selectedThreadIdRef.current = selectedThread?.id || null
@@ -4090,23 +4097,7 @@ export default function MailboxPage() {
 
   const loadMailboxTags = useCallback(async () => {
     const { data } = await dedupedGet<{ tags: unknown[] }>('/api/mailbox/preferences/tags')
-    const rawTags: unknown[] = Array.isArray(data?.tags) ? data.tags : []
-    const tags = rawTags
-      .filter((tag: unknown): tag is MailboxTagItem => {
-        if (!tag || typeof tag !== 'object') return false
-        const candidate = tag as Record<string, unknown>
-        return (
-          typeof candidate.id === 'string' &&
-          typeof candidate.label === 'string' &&
-          typeof candidate.color === 'string'
-        )
-      })
-      .map((tag) => ({
-        id: tag.id,
-        label: tag.label,
-        color: tag.color,
-        sort_order: Number.isFinite(tag.sort_order) ? Number(tag.sort_order) : 0,
-      }))
+    const tags = normalizeMailboxTags(data?.tags)
     setMailboxTags(tags)
     setMailboxTagsLoaded(true)
   }, [])
@@ -4189,11 +4180,24 @@ export default function MailboxPage() {
     // Functional update: messagesRef lags behind queued optimistic writes (e.g. a trash flag set a
     // moment ago), and merging over that stale snapshot would resurrect the just-trashed row.
     setMessages((prev) => {
-      let matched = false
+      let changed = false
       const merged = prev.map((message) => {
         const fresh = freshById.get(message.id)
         if (!fresh) return message
-        matched = true
+        const freshTagIds = fresh.user_tag_ids ?? []
+        const currentTagIds = message.user_tag_ids ?? []
+        if (
+          message.is_read === fresh.is_read &&
+          message.is_archived === fresh.is_archived &&
+          message.is_provider_trashed === fresh.is_provider_trashed &&
+          message.is_provider_junk === fresh.is_provider_junk &&
+          message.is_provider_sent === fresh.is_provider_sent &&
+          currentTagIds.length === freshTagIds.length &&
+          currentTagIds.every((id, index) => id === freshTagIds[index])
+        ) {
+          return message
+        }
+        changed = true
         return {
           ...message,
           is_read: fresh.is_read,
@@ -4204,7 +4208,8 @@ export default function MailboxPage() {
           is_provider_sent: fresh.is_provider_sent,
         }
       })
-      if (!matched) return prev
+      // Unchanged rows keep the same array so the filter/sort pass and the prefetch effect stay idle.
+      if (!changed) return prev
       messagesRef.current = merged
       return merged
     })
@@ -5363,15 +5368,16 @@ export default function MailboxPage() {
         if (pending.importedMessage) return candidate.id === pending.importedMessage.id
         if (local.provider_message_id) return candidate.provider_message_id === local.provider_message_id
         // Graph sendMail can return no message id. Only match a new sent copy with the same content and send window.
+        // An empty-body reply's provider copy starts with the quoted history, so the match
+        // falls back to sender, subject, recipients and the send window alone.
         const sentAt = Date.parse(local.received_at || '')
         const receivedAt = Date.parse(candidate.received_at || '')
-        const body = local.body_text?.trim()
+        const body = local.body_text?.trim() ?? ''
         return candidate.is_provider_sent &&
           candidate.from_email?.toLowerCase() === local.from_email?.toLowerCase() &&
           candidate.subject === local.subject &&
           candidate.to_emails === local.to_emails &&
-          Boolean(body) &&
-          candidate.body_text?.trim().startsWith(body || '') &&
+          (candidate.body_text ?? '').trim().startsWith(body) &&
           Math.abs(receivedAt - sentAt) < 120_000
       })
       if (imported) pending.importedMessage = imported
@@ -5508,29 +5514,35 @@ export default function MailboxPage() {
     attachmentCacheRef.current.clear()
   }, [])
 
-  const prefetchThread = useCallback(
-    async (threadId: string) => {
-      if (threadCacheRef.current.has(threadId) || threadPrefetchInFlightRef.current.has(threadId))
+  const prefetchMessageThread = useCallback(
+    async (messageId: string) => {
+      const cacheKey = messageThreadCacheKey(messageId)
+      if (threadCacheRef.current.has(cacheKey) || threadPrefetchInFlightRef.current.has(cacheKey))
         return
 
-      threadPrefetchInFlightRef.current.add(threadId)
+      threadPrefetchInFlightRef.current.add(cacheKey)
       try {
         const readSeq = pendingTrashRef.current.beginRead()
-        const { data } = await apiClient.get(`/api/mailbox/threads/${threadId}`)
+        const { data } = await apiClient.get<{ thread?: MailThread | null; messages?: unknown }>(
+          `/api/mailbox/messages/${messageId}/thread`
+        )
+        const threadId = typeof data?.thread?.id === 'string' ? data.thread.id : ''
         const normalizedThreadMessages = pendingTrashRef.current.apply(
           reconcileSentReplies(threadId, normalizeThreadMessages(data?.messages)),
           readSeq
         )
         pendingTrashRef.current.completeRead(readSeq)
-        writeThreadCache(threadId, {
-          thread: data.thread || null,
+        if (!mailboxMountedRef.current) return
+        if (!normalizedThreadMessages.some((message) => message.id === messageId)) return
+        writeThreadCache(cacheKey, {
+          thread: data?.thread || null,
           messages: normalizedThreadMessages,
         })
         syncInboxListFromThreadMessages(normalizedThreadMessages)
       } catch {
         // Prefetching is best effort; a failure just means the thread loads on demand.
       } finally {
-        threadPrefetchInFlightRef.current.delete(threadId)
+        threadPrefetchInFlightRef.current.delete(cacheKey)
       }
     },
     [writeThreadCache, syncInboxListFromThreadMessages, reconcileSentReplies]
@@ -5706,6 +5718,7 @@ export default function MailboxPage() {
           )
           if (stateChangedIds.size > 0) {
             clearMessageRemovalAnimation([...trashedIds, ...junkedIds, ...archivedIds])
+            threadAdvanceAnchorRef.current = null
             selectTopThreadAfterTrashRef.current = true
           }
 
@@ -5749,7 +5762,7 @@ export default function MailboxPage() {
       message: string,
       history?: Array<{ role: 'user' | 'assistant'; content: string }>,
       retry?: AiRetryRequest
-    ): Promise<{ message: string; action?: string; systemPrompt?: string; evaluation?: AiEvaluation; retryToken?: string }> => {
+    ): Promise<{ message: string; action?: string; systemPrompt?: string; ctas?: Array<{ label: string; to?: string; retryPrompt?: string; sendPrompt?: string }>; evaluation?: AiEvaluation; retryToken?: string }> => {
       const openMessage =
         threadMessages.length > 0 ? threadMessages[threadMessages.length - 1] : null
       // Settings / AI Assistant lets the user withhold data sources; withheld sources are simply absent.
@@ -5808,6 +5821,7 @@ export default function MailboxPage() {
               identity_group: account.identity_group,
             }))
           : [],
+        threadViewSettings: aiAccess.messages ? threadingOptions : null,
       })
 
       const { data } = await apiClient.post('/api/ai-chat/mailbox-automation', {
@@ -5829,6 +5843,9 @@ export default function MailboxPage() {
         return {
           message: plan.explanation || 'No automation change was needed.',
           systemPrompt: data.systemPrompt,
+          ctas: isThreadGroupingQuestion(message)
+            ? [{ label: 'Open Thread View settings', to: '/mailbox?tab=settings&settings=accounts&open=threadView' }]
+            : undefined,
           evaluation: buildAiEvaluation(
             isMutationRequest(message)
               ? ['The request asks for an automation change, but no rule was returned, so nothing was configured. Return a rule, or explain exactly what is blocking it.']
@@ -5929,6 +5946,7 @@ export default function MailboxPage() {
       runAutomationRuleById,
       selectedAutomationRuleId,
       threadMessages,
+      threadingOptions,
       user,
     ]
   )
@@ -6200,6 +6218,24 @@ export default function MailboxPage() {
     }, 350)
   }, [setTabInUrl])
 
+  // Deep link (?open=threadView, e.g. from an AI assistant CTA) that lands on the
+  // settings tab with the Mailbox Settings card and its Thread View section open.
+  useEffect(() => {
+    if (searchParams.get('open') !== 'threadView') return
+    const next = new URLSearchParams(searchParams)
+    next.set('tab', 'settings')
+    next.set('settings', 'accounts')
+    next.delete('open')
+    setSearchParams(next, { replace: true })
+    setShowMailboxSettings(true)
+    setMailboxSettingsSections((current) => ({ ...current, threadView: true }))
+    setTimeout(() => {
+      mailboxSettingsInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setMailboxSettingsHighlight(true)
+      setTimeout(() => setMailboxSettingsHighlight(false), 2500)
+    }, 350)
+  }, [searchParams, setSearchParams])
+
   const handleCreateMailboxTag = async () => {
     const label = newTagLabel.trim()
     if (!label) return
@@ -6225,12 +6261,22 @@ export default function MailboxPage() {
     setEditingTagId(tag.id)
     setEditingTagLabel(tag.label)
     setEditingTagColor(tag.color)
+    setEditingTagTimeItem(tag.time_item ?? defaultMailboxTimeItemSettings())
   }
 
   const handleSaveMailboxTag = async () => {
     if (!editingTagId) return
     const label = editingTagLabel.trim()
     if (!label) return
+    if (!Number.isInteger(editingTagTimeItem.duration_minutes) ||
+        editingTagTimeItem.duration_minutes < 1 || editingTagTimeItem.duration_minutes > 1440) {
+      setError('Time Item duration must be 1-1440 whole minutes.')
+      return
+    }
+    if (editingTagTimeItem.enabled && editingTagTimeItem.generate_description && !editingTagTimeItem.prompt.trim()) {
+      setError('Enter a prompt for the AI-generated Time Item description.')
+      return
+    }
 
     setTagsSaving(true)
     setError(null)
@@ -6238,6 +6284,7 @@ export default function MailboxPage() {
       await apiClient.put(`/api/mailbox/preferences/tags/${editingTagId}`, {
         label,
         color: editingTagColor,
+        time_item: editingTagTimeItem,
       })
       setEditingTagId(null)
       setEditingTagLabel('')
@@ -6249,6 +6296,125 @@ export default function MailboxPage() {
       setTagsSaving(false)
     }
   }
+  const acceptTimeItemActions = useCallback((actions: MailTimeItemAction[], notify = false) => {
+    for (const action of actions) {
+      if (action.status === 'succeeded') completedTimeItemKeysRef.current.add(`${action.message_id}:${action.tag_id}`)
+      if (notify && action.status === 'succeeded') showToast('Time Item action completed.', 'success')
+      if (notify && action.status === 'failed') showToast(`Tag applied. ${action.error || 'Time Item creation failed.'} Use Retry Time Item.`, 'error')
+      if (notify && (action.status === 'pending' || action.status === 'processing')) {
+        showToast('Time Item creation is in progress. Please retry later if it does not complete.', 'info')
+      }
+    }
+    setTimeItemActions((current) => {
+      const next = new Map(current.map((action) => [`${action.message_id}:${action.tag_id}`, action]))
+      for (const action of actions) next.set(`${action.message_id}:${action.tag_id}`, action)
+      return [...next.values()].filter((action) =>
+        !completedTimeItemKeysRef.current.has(`${action.message_id}:${action.tag_id}`))
+    })
+  }, [showToast])
+
+  useEffect(() => {
+    if (activeTab !== 'mailbox') return
+    let cancelled = false
+    const load = async () => {
+      try {
+        const { data } = await dedupedGet<{ actions: unknown }>('/api/mailbox/time-item-actions')
+        const actions = readMailTimeItemActions(data.actions)
+        if (!cancelled) {
+          setTimeItemActions(actions.filter((action) =>
+            !completedTimeItemKeysRef.current.has(`${action.message_id}:${action.tag_id}`)))
+        }
+      } catch (err) {
+        if (!cancelled) setError(apiErrorMessage(err))
+      }
+    }
+    void load()
+    const interval = window.setInterval(() => void load(), 15_000)
+    return () => { cancelled = true; window.clearInterval(interval) }
+  }, [activeTab])
+
+  const applyConfirmedTagIds = (messageId: string, tagIds: string[]) => {
+    const apply = <T extends { id: string; user_tag_ids: string[] }>(messages: T[]) =>
+      messages.map((message) => message.id === messageId ? { ...message, user_tag_ids: tagIds } : message)
+    setMessages(apply)
+    setThreadMessages(apply)
+    invalidateThreadCacheForMessages([messageId])
+  }
+
+  const refreshThreadAfterMutation = async () => {
+    const messageId = threadMessagesRef.current.find((message) => !message.id.startsWith('sent-draft:'))?.id
+    if (messageId) await handleOpenThreadFromMessageId(messageId, true)
+  }
+
+  const refreshAfterTagMutation = async () => {
+    try {
+      await loadMessages(inboxLoadLimitRef.current)
+    } catch (err) {
+      setError(`Could not refresh email tags: ${apiErrorMessage(err)}`)
+    }
+    await refreshThreadAfterMutation()
+  }
+
+  const handleCreateTimeItemFromEmail = async (
+    message: { id: string; user_tag_ids: string[] }, tag: MailboxTagItem, retry = false
+  ) => {
+    const key = `${message.id}:${tag.id}`
+    if ([...pendingTimeItemsRef.current].some((pending) => pending.startsWith(`${message.id}:`)) || !tag.time_item?.enabled) return
+    if (tagsSaving) return
+    if (!retry && message.user_tag_ids.includes(tag.id)) return
+    pendingTimeItemsRef.current.add(key)
+    setPendingTimeItems(new Set(pendingTimeItemsRef.current))
+    try {
+      if (retry) {
+        const { data } = await apiClient.post<{ action: unknown }>(
+          `/api/mailbox/messages/${message.id}/time-item-retry`, { tag_id: tag.id })
+        acceptTimeItemActions(readMailTimeItemActions([data.action]), true)
+      } else {
+        const tagIds = Array.from(new Set([...message.user_tag_ids, tag.id]))
+        const { data } = await apiClient.post<{ tag_ids: string[]; time_item_actions: unknown }>(
+          `/api/mailbox/messages/${message.id}/tags`, { tag_ids: tagIds })
+        applyConfirmedTagIds(message.id, data.tag_ids)
+        acceptTimeItemActions(readMailTimeItemActions(data.time_item_actions), true)
+      }
+    } catch (err) {
+      showToast(apiErrorMessage(err), 'error')
+      // A failed response may follow a committed tag write. Refresh instead of rolling it back.
+      await refreshAfterTagMutation()
+    } finally {
+      pendingTimeItemsRef.current.delete(key)
+      setPendingTimeItems(new Set(pendingTimeItemsRef.current))
+    }
+  }
+
+  const renderTimeItemQuickButtons = (message: { id: string; subject: string | null; user_tag_ids: string[]; is_draft?: boolean }) => (
+    mailboxTags.map((tag) => {
+      if (!tag?.time_item?.enabled || message.is_draft || message.id.startsWith('sent-draft:')) return null
+      const applied = message.user_tag_ids.includes(tag.id)
+      const action = timeItemActions.find((entry) => entry.message_id === message.id && entry.tag_id === tag.id)
+      if (applied && !action) return null
+      const pending = pendingTimeItems.has(`${message.id}:${tag.id}`)
+      const busy = pending
+      const label = applied ? `Retry Time Item using ${tag.label}` : `Apply ${tag.label} and create Time Item`
+      return (
+        <IconButton
+          key={`time-item:${tag.id}`}
+          emphasis="outline"
+          size="compact"
+          disabled={busy || tagsSaving || [...pendingTimeItems].some((key) => key.startsWith(`${message.id}:`))}
+          loading={busy}
+          title={action?.error || label}
+          label={label}
+          style={{ backgroundColor: tag.color, borderColor: tag.color, color: readableForegroundFor(tag.color) }}
+          icon={applied ? <RefreshCw aria-hidden="true" /> : <CalendarPlus aria-hidden="true" />}
+          onKeyDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation()
+            void handleCreateTimeItemFromEmail(message, tag, applied)
+          }}
+        />
+      )
+    })
+  )
 
   const handleDeleteMailboxTag = async (tagId: string) => {
     setTagsSaving(true)
@@ -6277,7 +6443,7 @@ export default function MailboxPage() {
   }
 
   const handleToggleTagOnSelectedMessage = async (tagId: string) => {
-    if (!selectedTagMessage) return
+    if (!selectedTagMessage || tagsSaving || [...pendingTimeItemsRef.current].some((key) => key.startsWith(`${selectedTagMessage.id}:`))) return
 
     const messageId = selectedTagMessage.id
     const previousTagIds = selectedTagMessage.user_tag_ids
@@ -6302,14 +6468,15 @@ export default function MailboxPage() {
     setTagsSaving(true)
     setError(null)
     try {
-      await apiClient.post(`/api/mailbox/messages/${messageId}/tags`, {
+      const { data } = await apiClient.post(`/api/mailbox/messages/${messageId}/tags`, {
         tag_ids: nextTagIds,
       })
+      applyConfirmedTagIds(messageId, data.tag_ids)
+      acceptTimeItemActions(readMailTimeItemActions(data.time_item_actions), true)
       invalidateThreadCacheForMessages([messageId])
     } catch (err) {
       setError(apiErrorMessage(err))
-      setThreadMessages((prev) => applyTagIds(prev, previousTagIds))
-      setMessages((prev) => applyTagIds(prev, previousTagIds))
+      await refreshAfterTagMutation()
     } finally {
       setTagsSaving(false)
     }
@@ -6317,7 +6484,8 @@ export default function MailboxPage() {
 
   // Applies (or removes) a tag across every message in the open thread at once.
   const handleToggleTagOnThread = async (tagId: string) => {
-    if (!threadMessages.length) return
+    if (!threadMessages.length || tagsSaving || threadMessages.some((message) =>
+      [...pendingTimeItemsRef.current].some((key) => key.startsWith(`${message.id}:`)))) return
 
     const isRemoval = threadMessages.every((message) => message.user_tag_ids.includes(tagId))
     const targets = threadMessages.filter((message) =>
@@ -6326,9 +6494,6 @@ export default function MailboxPage() {
     if (targets.length === 0) return
 
     const targetIds = targets.map((message) => message.id)
-    const previousTagIdsByMessageId = new Map(
-      targets.map((message) => [message.id, message.user_tag_ids])
-    )
     const targetIdSet = new Set(targetIds)
     const applyChange = <T extends { id: string; user_tag_ids: string[] }>(
       list: T[],
@@ -6363,24 +6528,21 @@ export default function MailboxPage() {
     setError(null)
     try {
       await Promise.all(
-        targets.map((message) => {
+        targets.map(async (message) => {
           const nextTagIds = isRemoval
             ? message.user_tag_ids.filter((id) => id !== tagId)
             : [...message.user_tag_ids, tagId]
-          return apiClient.post(`/api/mailbox/messages/${message.id}/tags`, {
+          const { data } = await apiClient.post(`/api/mailbox/messages/${message.id}/tags`, {
             tag_ids: nextTagIds,
           })
+          applyConfirmedTagIds(message.id, data.tag_ids)
+          acceptTimeItemActions(readMailTimeItemActions(data.time_item_actions), true)
         })
       )
       invalidateThreadCacheForMessages(targetIds)
     } catch (err) {
       setError(apiErrorMessage(err))
-      setThreadMessages((prev) =>
-        applyChange(prev, (message) => previousTagIdsByMessageId.get(message.id) ?? message.user_tag_ids)
-      )
-      setMessages((prev) =>
-        applyChange(prev, (message) => previousTagIdsByMessageId.get(message.id) ?? message.user_tag_ids)
-      )
+      await refreshAfterTagMutation()
     } finally {
       setTagsSaving(false)
     }
@@ -6476,7 +6638,12 @@ export default function MailboxPage() {
     if (!oauthSuccess && !oauthError) return
 
     if (oauthSuccess === 'true') {
-      setOauthNotice({ type: 'success', message: '__history_prompt__' })
+      setOauthNotice({
+        type: 'success',
+        message: searchParams.get('oauth_reconnected') === 'true'
+          ? 'Email account reconnected. Retry the failed action or sync.'
+          : '__history_prompt__',
+      })
       setError(null)
       void loadAccounts()
     }
@@ -6491,6 +6658,7 @@ export default function MailboxPage() {
 
     const next = new URLSearchParams(searchParams)
     next.delete('oauth_success')
+    next.delete('oauth_reconnected')
     next.delete('oauth_error')
     setSearchParams(next, { replace: true })
   }, [searchParams, setSearchParams, loadAccounts, loadMessages])
@@ -6528,12 +6696,13 @@ export default function MailboxPage() {
 
   const handleConnectOAuth = async (
     provider: 'gmail' | 'outlook',
-    identityGroup = accountForm.identity_group || 'personal'
+    identityGroup = accountForm.identity_group || 'personal',
+    accountId?: string,
   ) => {
     setError(null)
     try {
       const { data } = await apiClient.get(`/api/mailbox/oauth/${provider}/auth-url`, {
-        params: { identity_group: identityGroup },
+        params: { identity_group: identityGroup, ...(accountId ? { account_id: accountId } : {}) },
         withCredentials: true,
       })
       const authUrl = typeof data?.authUrl === 'string' ? data.authUrl : ''
@@ -6553,7 +6722,7 @@ export default function MailboxPage() {
       return
     }
 
-    void handleConnectOAuth(account.provider, account.identity_group)
+    void handleConnectOAuth(account.provider, account.identity_group, account.id)
   }
 
   const handleSyncAccount = async (accountId: string, resetCursor = false) => {
@@ -7299,6 +7468,16 @@ export default function MailboxPage() {
         writeThreadCache(threadId, { thread: data.thread || null, messages: mergedMessages })
         syncInboxListFromThreadMessages(mergedMessages)
         if (isStale) return
+        // Revalidation can add messages the cached thread did not have; keep them
+        // collapsed so reopening an email never expands unselected messages.
+        const cachedIds = new Set(cached.messages.map((message) => message.id))
+        setCollapsedThreadMessageIds((previous) => {
+          const next = new Set(previous)
+          for (const message of mergedMessages) {
+            if (!cachedIds.has(message.id) && message.id !== focusedMessageId) next.add(message.id)
+          }
+          return next.size === previous.size ? previous : next
+        })
         setSelectedThread(data.thread || null)
         setThreadMessages(mergedMessages)
         return
@@ -7345,6 +7524,11 @@ export default function MailboxPage() {
     setMessagesTotal((prev) => Math.max(0, prev - removedCount))
 
     threadCacheRef.current.delete(threadId)
+    for (const [key, entry] of threadCacheRef.current) {
+      if (entry.thread?.id === threadId || entry.messages.some((message) => message.id === messageId)) {
+        threadCacheRef.current.delete(key)
+      }
+    }
     if (selectedThreadIdRef.current === threadId) {
       selectedThreadIdRef.current = null
       setSelectedThread(null)
@@ -7356,7 +7540,9 @@ export default function MailboxPage() {
   }, [inaccessibleThread])
 
   const handleOpenThreadFromMessageId = async (messageId: string, refreshOnly = false) => {
-    if (!refreshOnly && !selectedThreadLoading &&
+    if (!refreshOnly && linkedMessageIdRef.current && messageId !== linkedMessageIdRef.current) clearLinkedEmail()
+    const openingLinkedEmail = !refreshOnly && messageId === linkedMessageIdRef.current
+    if (!openingLinkedEmail && !refreshOnly && !selectedThreadLoading &&
       threadMessagesRef.current.some((message) => message.id === messageId)) {
       if (openingMailboxMessageId) {
         openThreadRequestSeqRef.current += 1
@@ -7375,13 +7561,41 @@ export default function MailboxPage() {
     if (refreshOnly) {
       threadRefreshInFlightRef.current = requestSeq
       threadRefreshQueuedRef.current = false
-    } else {
+    }
+    let shownFromCache = false
+    if (!refreshOnly) {
       openThreadRequestSeqRef.current = requestSeq
       setOpeningMailboxMessageId(messageId)
       setError(null)
-      // Keep usable content mounted until we know whether this is a different conversation.
-      setSelectedThreadLoading(threadMessagesRef.current.length === 0)
+      const cached = threadCacheRef.current.get(messageThreadCacheKey(messageId))
+      if (!openingLinkedEmail && cached && cached.messages.some((message) => message.id === messageId)) {
+        // Warm cache: render now; the request below only revalidates.
+        const cachedThreadId = cached.thread?.id || ''
+        const cachedMessages = reconcileSentReplies(cachedThreadId, cached.messages)
+        shownFromCache = true
+        selectedThreadIdRef.current = cachedThreadId || null
+        setSelectedThread(cached.thread)
+        threadMessagesRef.current = cachedMessages
+        setThreadMessages(cachedMessages)
+        setInaccessibleThread(null)
+        setExpandedSourceDetailsMessageIds(new Set())
+        setActiveDraft(null)
+        setCollapsedThreadMessageIds(getDefaultCollapsedThreadMessageIds(cachedMessages, messageId))
+        selectThreadMessage(messageId, { availableMessages: cachedMessages, includePreviousHeader: true })
+        setSelectedThreadLoading(false)
+        setOpeningMailboxMessageId(null)
+        void markThreadMessagesRead(cachedMessages)
+        if (isMobileMailboxLayout) setMobileMailboxScreen('thread')
+      } else {
+        // Keep usable content mounted until we know whether this is a different conversation.
+        setSelectedThreadLoading(threadMessagesRef.current.length === 0)
+      }
     }
+    // An in-flight open also blocks a duplicate background prefetch of the same email.
+    const openCacheKey = messageThreadCacheKey(messageId)
+    const claimedPrefetchSlot = !refreshOnly && !shownFromCache &&
+      !threadPrefetchInFlightRef.current.has(openCacheKey)
+    if (claimedPrefetchSlot) threadPrefetchInFlightRef.current.add(openCacheKey)
     const previousThreadId = selectedThreadIdRef.current
     try {
       const readSeq = pendingTrashRef.current.beginRead()
@@ -7392,7 +7606,8 @@ export default function MailboxPage() {
       pendingTrashRef.current.completeRead(readSeq)
 
       if (!mailboxMountedRef.current || requestSeq !== openThreadRequestSeqRef.current ||
-        (refreshOnly && previousThreadId !== selectedThreadIdRef.current)) {
+        (refreshOnly && previousThreadId !== selectedThreadIdRef.current) ||
+        (openingLinkedEmail && linkedMessageIdRef.current !== messageId)) {
         return
       }
 
@@ -7401,8 +7616,34 @@ export default function MailboxPage() {
         reconcileSentReplies(typeof threadId === 'string' ? threadId : '', normalizeThreadMessages(data?.messages)),
         readSeq
       )
+      if (openingLinkedEmail && !normalizedThreadMessages.some((message) => message.id === messageId)) {
+        throw new Error('The linked email is no longer available. It may have been deleted or disconnected.')
+      }
       const currentMessages = threadMessagesRef.current
       const currentById = new Map(currentMessages.map((message) => [message.id, message]))
+      if (shownFromCache) {
+        // Revalidating a cached render: the server copy wins, except locally applied read state.
+        const revalidated = normalizedThreadMessages.map((message) =>
+          currentById.get(message.id)?.is_read && !message.is_read ? { ...message, is_read: true } : message
+        )
+        const revalidatedThreadId = typeof threadId === 'string' && threadId ? threadId : previousThreadId
+        writeThreadCache(messageThreadCacheKey(messageId), { thread: data.thread || null, messages: revalidated })
+        syncInboxListFromThreadMessages(normalizedThreadMessages)
+        if (threadContentSignature(currentMessages) === threadContentSignature(revalidated)) return
+        if (revalidatedThreadId) selectedThreadIdRef.current = revalidatedThreadId
+        setSelectedThread(data.thread || null)
+        threadMessagesRef.current = revalidated
+        setThreadMessages(revalidated)
+        const previousIds = new Set(currentMessages.map((message) => message.id))
+        setCollapsedThreadMessageIds((previous) => {
+          const next = new Set(previous)
+          for (const message of revalidated) {
+            if (!previousIds.has(message.id) && message.id !== messageId) next.add(message.id)
+          }
+          return next.size === previous.size ? previous : next
+        })
+        return
+      }
       const isExistingConversation = currentMessages.length > 0 && (
         threadId === selectedThreadIdRef.current ||
         normalizedThreadMessages.some((message) => currentById.has(message.id))
@@ -7430,6 +7671,9 @@ export default function MailboxPage() {
           thread: nextThread,
           messages: nextMessages,
         })
+        if (!refreshOnly) {
+          writeThreadCache(messageThreadCacheKey(messageId), { thread: nextThread, messages: nextMessages })
+        }
       }
       syncInboxListFromThreadMessages(normalizedThreadMessages)
       threadMessagesRef.current = nextMessages
@@ -7439,6 +7683,17 @@ export default function MailboxPage() {
         setExpandedSourceDetailsMessageIds(new Set())
         setActiveDraft(null)
         setCollapsedThreadMessageIds(getDefaultCollapsedThreadMessageIds(nextMessages, messageId))
+      } else {
+        // Merging another provider thread into the open conversation must not expand
+        // its messages; only the opened message gets expanded (by selectThreadMessage).
+        const previousIds = new Set(currentMessages.map((message) => message.id))
+        setCollapsedThreadMessageIds((previous) => {
+          const next = new Set(previous)
+          for (const message of nextMessages) {
+            if (!previousIds.has(message.id) && message.id !== messageId) next.add(message.id)
+          }
+          return next.size === previous.size ? previous : next
+        })
       }
       if (!refreshOnly) {
         selectThreadMessage(messageId, {
@@ -7453,9 +7708,13 @@ export default function MailboxPage() {
       }
     } catch (err) {
       if (!mailboxMountedRef.current || requestSeq !== openThreadRequestSeqRef.current ||
-        (refreshOnly && previousThreadId !== selectedThreadIdRef.current)) return
+        (refreshOnly && previousThreadId !== selectedThreadIdRef.current) ||
+        (openingLinkedEmail && linkedMessageIdRef.current !== messageId)) return
+      // A cached render is still usable; a failed revalidation is not worth an error banner.
+      if (shownFromCache) return
       setError(apiErrorMessage(err))
     } finally {
+      if (claimedPrefetchSlot) threadPrefetchInFlightRef.current.delete(openCacheKey)
       if (refreshOnly && threadRefreshInFlightRef.current === requestSeq) {
         threadRefreshInFlightRef.current = null
         if (threadRefreshQueuedRef.current && mailboxMountedRef.current &&
@@ -7473,6 +7732,15 @@ export default function MailboxPage() {
 
   const refreshOpenThreadRef = useRef(handleOpenThreadFromMessageId)
   refreshOpenThreadRef.current = handleOpenThreadFromMessageId
+  useEffect(() => {
+    if (activeTab !== 'mailbox' || isLoading || linkedMessageParam === null) return
+    if (!linkedMessageId) {
+      setError('The linked email URL has an invalid message ID.')
+      return
+    }
+    void refreshOpenThreadRef.current(linkedMessageId)
+  }, [activeTab, isLoading, linkedMessageId, linkedMessageParam])
+
   useEffect(() => {
     if (!selectedThread) {
       observedThreadInboxRef.current = null
@@ -7492,6 +7760,7 @@ export default function MailboxPage() {
   }, [messages, selectedThread, selectedThreadLoading])
 
   const handleOpenThreadFromInbox = async (message: MailMessage) => {
+    clearLinkedEmail()
     if (message.is_draft) {
       const record = drafts.find((entry) => entry.id === message.draft_id)
       if (record) {
@@ -7559,6 +7828,7 @@ export default function MailboxPage() {
 
   const handleRemoveLocalMessage = async (messageId: string) => {
     setError(null)
+    beginAdvanceAfterRemoval([messageId])
 
     // The row leaves the list before the request resolves; a failure restores it via the reload below.
     await playMessageRemovalAnimation([messageId])
@@ -7709,13 +7979,30 @@ export default function MailboxPage() {
       })
   }
 
+  // Remembers what sat below the removed rows (so the viewer advances to the next email) and, when the
+  // open email is among them, swaps the viewer to a loader right away instead of leaving it on screen.
+  const beginAdvanceAfterRemoval = (messageIds: string[]) => {
+    advanceSeqRef.current += 1
+    threadAdvanceAnchorRef.current = buildThreadAdvanceAnchor(filteredMessages, messageIds)
+    const removed = new Set(messageIds)
+    if (!isMobileMailboxLayout && threadMessagesRef.current.some((message) => removed.has(message.id))) {
+      setAdvancingAfterRemoval(true)
+    }
+  }
+
   const trashMessagesByIds = async (messageIds: string[]) => {
     if (!messageIds.length) return
 
     setError(null)
+    setActionErrorAccounts(null)
+    const messageAccounts = new Map(messagesRef.current.map((message) => [message.id, message.account_id]))
+    for (const message of threadMessagesRef.current) {
+      if (message.account_id) messageAccounts.set(message.id, message.account_id)
+    }
     const trashedIds = new Set(messageIds)
     pendingTrashRef.current.register(messageIds, true)
     for (const id of messageIds) sessionTrashedIdsRef.current.add(id)
+    beginAdvanceAfterRemoval(messageIds)
 
     // Optimistic: the rows animate out and the next thread opens before the provider round-trip finishes.
     await playMessageRemovalAnimation(messageIds)
@@ -7745,7 +8032,13 @@ export default function MailboxPage() {
       pendingTrashRef.current.settle(messageIds.filter((id) => !failedIds.includes(id)))
       if (failedIds.length > 0) {
         const firstFailure = results.find((result) => result.status === 'rejected') as PromiseRejectedResult
-        setError(apiErrorMessage(firstFailure.reason))
+        const message = apiErrorMessage(firstFailure.reason)
+        const accountIds = Array.from(new Set(failedIds.flatMap((id) => {
+          const accountId = messageAccounts.get(id)
+          return accountId ? [accountId] : []
+        })))
+        setActionErrorAccounts({ message, accountIds })
+        setError(message)
         // Roll back only the ids that actually failed; the ones that succeeded stay trashed.
         const failedIdSet = new Set(failedIds)
         for (const id of failedIds) sessionTrashedIdsRef.current.delete(id)
@@ -7865,6 +8158,7 @@ export default function MailboxPage() {
     setThreadTrashing(true)
     const messageIds = threadMessages.map((message) => message.id)
     const removedIds = new Set(messageIds)
+    beginAdvanceAfterRemoval(messageIds)
 
     await playMessageRemovalAnimation(messageIds)
     invalidateThreadCacheForMessages(messageIds)
@@ -8632,7 +8926,7 @@ export default function MailboxPage() {
       // not only when the whole thread vanishes -- so an untagged email that's open always reacts.
       const openThreadMessageIds = new Set(threadMessages.map((message) => message.id))
       const shouldCollapseThreadViewer =
-        openThreadMessageIds.size > 0 && justHiddenIds.some((id) => openThreadMessageIds.has(id))
+        !linkedMessageId && openThreadMessageIds.size > 0 && justHiddenIds.some((id) => openThreadMessageIds.has(id))
       if (shouldCollapseThreadViewer) {
         setIsThreadViewerCollapsing(true)
         const previousThreadId = selectedThreadIdRef.current
@@ -8641,6 +8935,7 @@ export default function MailboxPage() {
         // Runs independently of the (longer) row fade below -- the viewer itself advances at its own, faster pace.
         window.setTimeout(() => {
           setIsThreadViewerCollapsing(false)
+          if (linkedMessageIdRef.current) return
           // Skip messages still belonging to the thread that just collapsed -- the mailbox API returns
           // a thread's full conversation regardless of per-message tags, so reopening the same thread_id
           // would just show the exact message that was supposed to have disappeared.
@@ -8697,6 +8992,7 @@ export default function MailboxPage() {
     activeSortState,
     areFiltersReady,
     threadMessages,
+    linkedMessageId,
   ])
 
   useEffect(() => {
@@ -8775,34 +9071,46 @@ export default function MailboxPage() {
   useEffect(() => {
     if (!selectTopThreadAfterTrashRef.current) return
 
+    const finishAdvance = () => {
+      selectTopThreadAfterTrashRef.current = false
+      threadAdvanceAnchorRef.current = null
+      setAdvancingAfterRemoval(false)
+    }
+
     // Mobile keeps the list screen after trashing, so auto-selection would yank the user back into the viewer.
     if (isMobileMailboxLayout) {
-      selectTopThreadAfterTrashRef.current = false
+      finishAdvance()
       return
     }
 
     // Rows still fading out (or whose trash is in flight) linger in filteredMessages; reopening their
     // thread would refetch it before the server has persisted the trash.
-    const topMessage = filteredMessages.find(
-      (message) =>
-        Boolean(message.thread_id) &&
-        !filterVanishingMessageIds.has(message.id) &&
-        !removingMessageIds.has(message.id) &&
-        !(message.is_provider_trashed && pendingTrashRef.current.has(message.id))
+    const isLeaving = (message: MailMessage) =>
+      filterVanishingMessageIds.has(message.id) ||
+      removingMessageIds.has(message.id) ||
+      Boolean(message.is_provider_trashed && pendingTrashRef.current.has(message.id))
+    const eligible = filteredMessages.filter(
+      (message) => Boolean(message.thread_id) && !isLeaving(message)
     )
-    if (!topMessage?.thread_id) {
-      if (filteredMessages.length === 0) {
-        selectTopThreadAfterTrashRef.current = false
-        setSelectedThread(null)
-        setThreadMessages([])
-        selectedThreadIdRef.current = null
-        setActiveDraft(null)
-      }
+    const nextMessage = pickNextMessageAfterRemoval(eligible, threadAdvanceAnchorRef.current)
+    if (!nextMessage) {
+      // Wait while rows are still animating out; otherwise nothing is left to open.
+      if (filteredMessages.some(isLeaving)) return
+      finishAdvance()
+      setSelectedThread(null)
+      setThreadMessages([])
+      selectedThreadIdRef.current = null
+      setActiveDraft(null)
       return
     }
 
     selectTopThreadAfterTrashRef.current = false
-    void handleOpenThreadFromInboxRef.current(topMessage)
+    threadAdvanceAnchorRef.current = null
+    const advanceSeq = advanceSeqRef.current
+    // The loader stays up until the next email has rendered, so the removed one never reappears meanwhile.
+    void handleOpenThreadFromInboxRef.current(nextMessage).finally(() => {
+      if (mailboxMountedRef.current && advanceSeq === advanceSeqRef.current) setAdvancingAfterRemoval(false)
+    })
   }, [filteredMessages, filterVanishingMessageIds, removingMessageIds, isMobileMailboxLayout])
 
   const remainingSyncedMessages = Math.max(0, messagesTotal - messages.length)
@@ -8813,34 +9121,33 @@ export default function MailboxPage() {
     [filteredMessages, visibleTarget]
   )
 
-  // Warms the cache with the threads the user is most likely to open next: unread first, then the
-  // rows just below the open one. Opening any of them is then instant.
+  // Warms the cache with the conversations the user is most likely to open next: the rows directly
+  // below the open one (also what opens after a delete), then unread. Keyed by the candidate ids so
+  // routine list refreshes do not cancel and restart the warm-up.
+  const prefetchCandidateKey = useMemo(
+    () =>
+      isLoading
+        ? ''
+        : selectThreadPrefetchCandidates(
+            displayedMessages,
+            selectedThread?.id ?? null,
+            MAILBOX_THREAD_PREFETCH_LIMIT
+          ).join(','),
+    [displayedMessages, isLoading, selectedThread?.id]
+  )
+
   useEffect(() => {
-    if (isLoading || displayedMessages.length === 0) return
-
-    const selectedIndex = selectedThread
-      ? displayedMessages.findIndex((message) => message.thread_id === selectedThread.id)
-      : -1
-    const neighbours =
-      selectedIndex >= 0 ? displayedMessages.slice(selectedIndex + 1) : displayedMessages
-    const candidates: string[] = []
-
-    for (const message of [...displayedMessages.filter((entry) => !entry.is_read), ...neighbours]) {
-      const threadId = message.thread_id
-      if (!threadId || message.is_draft || threadId === selectedThread?.id) continue
-      if (candidates.includes(threadId)) continue
-      candidates.push(threadId)
-      if (candidates.length >= MAILBOX_THREAD_PREFETCH_LIMIT) break
-    }
-
-    if (candidates.length === 0) return
+    if (!prefetchCandidateKey) return
+    const candidates = prefetchCandidateKey.split(',')
 
     let cancelled = false
-    // Serialized so the prefetch never competes with a thread the user just clicked.
+    // Serialized and idle-scheduled so the prefetch never competes with a thread the user just clicked.
     const runPrefetch = async () => {
-      for (const threadId of candidates) {
+      for (const messageId of candidates) {
         if (cancelled) return
-        await prefetchThread(threadId)
+        await waitForBrowserIdle()
+        if (cancelled) return
+        await prefetchMessageThread(messageId)
       }
     }
 
@@ -8849,7 +9156,7 @@ export default function MailboxPage() {
       cancelled = true
       window.clearTimeout(handle)
     }
-  }, [displayedMessages, isLoading, prefetchThread, selectedThread])
+  }, [prefetchCandidateKey, prefetchMessageThread])
   // There's more to show either if the cache already holds hidden matches, or if more synced emails remain unfetched.
   const canLoadMoreMessages =
     filteredMessages.length > displayedMessages.length || remainingSyncedMessages > 0
@@ -9202,6 +9509,11 @@ export default function MailboxPage() {
                                 className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
                                 placeholder="Tag label"
                               />
+                              <MailboxTimeItemSettingsEditor
+                                value={editingTagTimeItem}
+                                onChange={setEditingTagTimeItem}
+                                disabled={tagsSaving}
+                              />
                               <div className="flex items-center gap-2">
                                 <input
                                   type="color"
@@ -9329,6 +9641,7 @@ export default function MailboxPage() {
                                 <input
                                   type="checkbox"
                                   checked={checked}
+                                  disabled={tagsSaving || [...pendingTimeItems].some((key) => key.startsWith(`${selectedTagMessage.id}:`))}
                                   onChange={() => void handleToggleTagOnSelectedMessage(tag.id)}
                                   className="h-3.5 w-3.5 rounded border-border"
                                 />
@@ -9457,6 +9770,9 @@ export default function MailboxPage() {
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={tagsSaving || (tagPickerScope === 'thread'
+                          ? threadMessages.some((message) => [...pendingTimeItems].some((key) => key.startsWith(`${message.id}:`)))
+                          : [...pendingTimeItems].some((key) => key.startsWith(`${selectedTagMessage?.id}:`)))}
                         onChange={() =>
                           void (tagPickerScope === 'thread'
                             ? handleToggleTagOnThread(tag.id)
@@ -9804,7 +10120,7 @@ export default function MailboxPage() {
                         text; Trusted renders sanitized HTML only for sender domains you have
                         explicitly approved. On mobile, open the format picker beside Forward to
                         choose Raw, Trusted, or System. A question mark indicates an untrusted
-                        sender domain; a checkmark indicates a trusted domain.
+                        sender domain; a shield indicates a trusted domain.
                       </li>
                       <li>
                         <span className="font-medium">Trust domain</span> popup -- prompts when you
@@ -10202,12 +10518,32 @@ export default function MailboxPage() {
                         value={queryInput}
                         onChange={(e) => setQueryInput(e.target.value)}
                         placeholder="Search subject, sender, recipients, and content"
-                        className={`w-full rounded-lg border bg-background pl-9 pr-3 py-2 text-xs transition-colors focus:outline-hidden focus:ring-2 focus:ring-ring ${
+                        className={`w-full rounded-lg border bg-background pl-9 ${
+                          isInboxHeaderCompact ? 'pr-9' : 'pr-16'
+                        } py-2 text-xs transition-colors focus:outline-hidden focus:ring-2 focus:ring-ring ${
                           isSearchComputing
                             ? 'border-warning-muted ring-1 ring-warning-muted animate-pulse motion-reduce:[animation-duration:3s]'
                             : 'border-input'
                         }`}
                       />
+                      {queryInput.length > 0 && (
+                        <Button
+                          emphasis="ghost"
+                          intent="neutral"
+                          size="micro"
+                          aria-label="Clear inbox search"
+                          title="Clear inbox search"
+                          icon={<X aria-hidden="true" />}
+                          onClick={() => {
+                            setQueryInput('')
+                            setCommittedQuery('')
+                            setIsSearchComputing(false)
+                          }}
+                          className="absolute right-1 top-1/2 -translate-y-1/2"
+                        >
+                          {!isInboxHeaderCompact && 'Clear'}
+                        </Button>
+                      )}
                     </div>
                     <Button
                       emphasis="outline"
@@ -10829,6 +11165,18 @@ export default function MailboxPage() {
                       <li>Checking your email provider's app password or permissions</li>
                       <li>Waiting a few minutes if you see rate limit errors</li>
                     </ul>
+                    {actionErrorAccounts?.message === error && accounts
+                      .filter((account) => account.provider !== 'imap' && actionErrorAccounts.accountIds.includes(account.id))
+                      .map((account) => (
+                        <Button
+                          key={account.id}
+                          emphasis="outline"
+                          size="compact"
+                          onClick={() => handleReconnectAccount(account)}
+                        >
+                          Reconnect {account.address}
+                        </Button>
+                      ))}
                     {inaccessibleThread && (
                       <Button
                         intent="danger"
@@ -11036,7 +11384,8 @@ export default function MailboxPage() {
                                 )
                               })}
                             </div>
-                            <div className="ml-auto flex shrink-0 items-center gap-1">
+                            <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
+                              {renderTimeItemQuickButtons(message)}
                               <IconButton
                                 emphasis="outline"
                                 onClick={(event) => {
@@ -11255,6 +11604,11 @@ export default function MailboxPage() {
                   Error: {error}
                 </div>
               )}
+              {linkedMessageId && threadMessages.some((message) => message.id === linkedMessageId) && (
+                <p data-testid="mailbox-linked-email" className="mb-3 rounded-md border border-info-muted bg-info-subtle px-3 py-2 text-xs text-info">
+                  Linked email open. Your inbox filters are unchanged.
+                </p>
+              )}
               <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                 <div
                   data-testid="mailbox-thread-actions"
@@ -11307,7 +11661,7 @@ export default function MailboxPage() {
                         }`}
                       >
                         {selectedMessageDomainTrusted
-                          ? <Check className="h-4 w-4" aria-hidden="true" />
+                          ? <ShieldCheck className="h-4 w-4" aria-hidden="true" />
                           : <HelpCircle className="h-4 w-4" aria-hidden="true" />}
                         <span className="sr-only">
                           {selectedMessageDomainTrusted ? 'Sender domain trusted' : 'Sender domain not trusted'}
@@ -11563,17 +11917,19 @@ export default function MailboxPage() {
               )}
               {selectedThread || activeDraft ? (
                 <>
-                  {selectedThreadLoading && (
-                    <div className="flex-1 flex items-center justify-center">
+                  {(selectedThreadLoading || advancingAfterRemoval) && (
+                    <div className="flex-1 flex items-center justify-center" data-testid="mailbox-thread-loading">
                       <div className="text-center">
                         <div className="inline-flex h-8 w-8 items-center justify-center rounded-full border-2 border-primary/20">
                           <div className="h-6 w-6 rounded-full border-2 border-transparent border-t-primary animate-spin" />
                         </div>
-                        <p className="mt-2 text-sm text-muted-foreground">Loading message...</p>
+                        <p className="mt-2 text-sm text-muted-foreground">
+                          {advancingAfterRemoval ? 'Opening next email...' : 'Loading message...'}
+                        </p>
                       </div>
                     </div>
                   )}
-                  {!selectedThreadLoading && threadMessages.length > 0 && (
+                  {!selectedThreadLoading && !advancingAfterRemoval && threadMessages.length > 0 && (
                     <div
                       ref={threadReaderRef}
                       data-testid="mailbox-thread-scroll"
@@ -11813,6 +12169,7 @@ export default function MailboxPage() {
                                   >
                                     Tag
                                   </Button>
+                                  {renderTimeItemQuickButtons(message)}
                                     <span className="text-[11px] text-muted-foreground">
                                       {formatTimestamp(message.received_at, userDateFormat)}
                                     </span>
@@ -12092,9 +12449,9 @@ export default function MailboxPage() {
                               ) : (
                                 <div className="space-y-2">
                                   <p className="whitespace-pre-wrap wrap-break-word font-mono text-xs leading-relaxed text-black">
-                                    {splitBody.body || splitBody.quoted}
+                                    {splitBody.body || <span className="text-black/60">(No reply text)</span>}
                                   </p>
-                                  {splitBody.body && splitBody.quoted && (
+                                  {splitBody.quoted && (
                                     <details className="rounded border border-border text-black">
                                       <summary className="min-h-11 cursor-pointer px-3 py-2 text-xs font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
                                         Quoted history
@@ -12430,38 +12787,24 @@ export default function MailboxPage() {
                           className="w-full rounded-md border border-input bg-background px-2.5 py-2 text-xs resize-y"
                         />
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            ref={draftAttachmentInputRef}
-                            type="file"
-                            multiple
-                            onChange={(event) => void handleDraftAttachmentChange(event)}
-                            className="hidden"
-                            aria-label="Add attachments"
-                          />
-                          <Button
-                            emphasis="outline"
-                            size="compact"
-                            onClick={() => draftAttachmentInputRef.current?.click()}
-                            icon={<Paperclip className="h-3.5 w-3.5" />}
-                          >
-                            Add attachments
-                          </Button>
-                          {activeDraft.attachments.map((attachment) => (
-                            <span
-                              key={attachment.filename}
-                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-1 text-[11px]"
-                            >
-                              <span className="max-w-56 truncate">{attachment.filename}</span>
-                              <IconButton
-                                size="micro"
-                                onClick={() => removeDraftAttachment(attachment.filename)}
-                                label={`Remove ${attachment.filename}`}
-                                icon={<X />}
-                              />
-                            </span>
-                          ))}
-                        </div>
+                        {activeDraft.attachments.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {activeDraft.attachments.map((attachment) => (
+                              <span
+                                key={attachment.filename}
+                                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-1 text-[11px]"
+                              >
+                                <span className="max-w-56 truncate">{attachment.filename}</span>
+                                <IconButton
+                                  size="micro"
+                                  onClick={() => removeDraftAttachment(attachment.filename)}
+                                  label={`Remove ${attachment.filename}`}
+                                  icon={<X />}
+                                />
+                              </span>
+                            ))}
+                          </div>
+                        )}
 
                         {draftError && (
                           <p className="rounded-md border border-danger-muted bg-danger-subtle px-2 py-1 text-[11px] text-danger">
@@ -12475,12 +12818,30 @@ export default function MailboxPage() {
                         )}
 
                         <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <input
+                            ref={draftAttachmentInputRef}
+                            type="file"
+                            multiple
+                            onChange={(event) => void handleDraftAttachmentChange(event)}
+                            className="hidden"
+                            aria-label="Add attachments"
+                          />
+                          <Button
+                            emphasis="outline"
+                            size="compact"
+                            onClick={() => draftAttachmentInputRef.current?.click()}
+                            icon={<Paperclip className="h-3.5 w-3.5" />}
+                            className="min-h-11"
+                          >
+                            Add attachments
+                          </Button>
                           <Button
                             intent="primary"
                             size="compact"
                             onClick={() => void handleSendDraft()}
                             disabled={draftSending || draftSaving}
                             icon={<ArrowRight className="h-3.5 w-3.5" />}
+                            className="min-h-11 w-36 max-w-full"
                           >
                             {draftSending ? 'Sending...' : 'Send'}
                           </Button>
@@ -12490,6 +12851,7 @@ export default function MailboxPage() {
                             onClick={() => void handleSaveDraft()}
                             disabled={draftSending || draftSaving}
                             icon={<Pencil className="h-3.5 w-3.5" />}
+                            className="min-h-11 w-36 max-w-full"
                           >
                             {draftSaving ? 'Saving...' : 'Save as Draft'}
                           </Button>
@@ -12499,6 +12861,7 @@ export default function MailboxPage() {
                             onClick={() => void handleDiscardDraft()}
                             disabled={draftSending || draftSaving}
                             icon={<Trash2 className="h-3.5 w-3.5" />}
+                            className="min-h-11"
                           >
                             Discard
                           </Button>
@@ -12513,13 +12876,15 @@ export default function MailboxPage() {
               ) : (
                 <div className="flex-1 flex items-center justify-center">
                   <div className="rounded-xl border border-dashed border-border p-6 text-sm text-muted-foreground text-center">
-                    {selectedThreadLoading || isLoading ? (
+                    {selectedThreadLoading || advancingAfterRemoval || isLoading ? (
                       <div>
                         <div className="inline-flex h-8 w-8 items-center justify-center rounded-full border-2 border-primary/20">
                           <div className="h-6 w-6 rounded-full border-2 border-transparent border-t-primary animate-spin" />
                         </div>
                         <p className="mt-2">
-                          {selectedThreadLoading
+                          {advancingAfterRemoval
+                            ? 'Opening next email...'
+                            : selectedThreadLoading
                             ? 'Loading message...'
                             : 'Preparing thread viewer...'}
                         </p>
@@ -12878,6 +13243,19 @@ export default function MailboxPage() {
                                 </Button>
                               </AccountActionTooltip>
                             )}
+                            {account.provider !== 'imap' &&
+                              !requiresMailboxReconnect(account) &&
+                              (account.status === 'error' || actionErrorAccounts?.accountIds.includes(account.id)) && (
+                                <AccountActionTooltip text="Authorize this email account again without removing imported data.">
+                                  <Button
+                                    emphasis="outline"
+                                    size="compact"
+                                    onClick={() => handleReconnectAccount(account)}
+                                  >
+                                    Reconnect {account.provider === 'gmail' ? 'Gmail' : 'Outlook'}
+                                  </Button>
+                                </AccountActionTooltip>
+                              )}
                             <AccountActionTooltip text="Change the history and folders included when this account syncs.">
                               <Button
                                 emphasis="outline"
@@ -15215,6 +15593,34 @@ export default function MailboxPage() {
                     >
                       {getInvitationAddActionState(invite, invitations).label}
                     </Button>
+                    {invite.location && /^https?:\/\//i.test(invite.location.trim()) && (
+                      <Button
+                        emphasis="outline"
+                        size="compact"
+                        onClick={() =>
+                          window.open(
+                            buildOutlookCalendarUrl({
+                              title: invite.summary || 'Calendar invitation',
+                              description:
+                                [
+                                  invite.organizer ? `Organizer: ${invite.organizer}` : null,
+                                  invite.status ? `Status: ${invite.status}` : null,
+                                ]
+                                  .filter((part): part is string => Boolean(part))
+                                  .join('\n\n') || undefined,
+                              start_time: invite.starts_at || new Date().toISOString(),
+                              end_time: invite.ends_at || new Date().toISOString(),
+                              meeting_link: invite.location,
+                              location: invite.location,
+                            }),
+                            '_blank',
+                            'noopener,noreferrer'
+                          )
+                        }
+                      >
+                        Open in Outlook
+                      </Button>
+                    )}
                     <Button
                       emphasis="outline"
                       size="compact"
@@ -15246,34 +15652,6 @@ export default function MailboxPage() {
                     >
                       Download ICS
                     </Button>
-                    {invite.location && /^https?:\/\//i.test(invite.location.trim()) && (
-                      <Button
-                        emphasis="outline"
-                        size="compact"
-                        onClick={() =>
-                          window.open(
-                            buildOutlookCalendarUrl({
-                              title: invite.summary || 'Calendar invitation',
-                              description:
-                                [
-                                  invite.organizer ? `Organizer: ${invite.organizer}` : null,
-                                  invite.status ? `Status: ${invite.status}` : null,
-                                ]
-                                  .filter((part): part is string => Boolean(part))
-                                  .join('\n\n') || undefined,
-                              start_time: invite.starts_at || new Date().toISOString(),
-                              end_time: invite.ends_at || new Date().toISOString(),
-                              meeting_link: invite.location,
-                              location: invite.location,
-                            }),
-                            '_blank',
-                            'noopener,noreferrer'
-                          )
-                        }
-                      >
-                        Open in Outlook
-                      </Button>
-                    )}
                     {normalizeSenderEntry(invite.organizer) && (
                       <Button
                         emphasis="outline"
@@ -15669,13 +16047,6 @@ export default function MailboxPage() {
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <Button
-                  emphasis="outline"
-                  onClick={handleDownloadInvitationIcs}
-                  disabled={calendarActionSaving}
-                >
-                  Download ICS
-                </Button>
-                <Button
                   intent="primary"
                   data-testid="mailbox-invitation-add-to-calendar-submit"
                   onClick={() => void handleAddInvitationToCalendarTargets()}
@@ -15683,6 +16054,13 @@ export default function MailboxPage() {
                   icon={<CalendarPlus className="h-4 w-4" />}
                 >
                   {calendarActionSaving ? 'Adding...' : selectedInvitationAddActionState.label}
+                </Button>
+                <Button
+                  emphasis="outline"
+                  onClick={handleDownloadInvitationIcs}
+                  disabled={calendarActionSaving}
+                >
+                  Download ICS
                 </Button>
               </div>
               {selectedInvitationAlreadyAdded && (

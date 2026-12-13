@@ -62,6 +62,7 @@ vi.mock('../../supabaseClient.js', () => ({
 // ─── Mock auth ──────────────────────────────────────────────
 
 const MOCK_USER_ID = '550e8400-e29b-41d4-a716-446655440000'
+const IMAGE_SPAM_GROUP_ID = 'a0420000-0000-4000-8000-000000000001'
 let mockUserRoles: string[] = ['moderator', 'user']
 
 vi.mock('../../middleware/auth.js', () => ({
@@ -114,6 +115,26 @@ describe('Guardian Routes', () => {
   })
 
   // ─── Access ───────────────────────────────────────────────
+
+  describe('image spam system group protection', () => {
+    it.each([IMAGE_SPAM_GROUP_ID, IMAGE_SPAM_GROUP_ID.toUpperCase()])('rejects edits and deletion of system group %s', async id => {
+      const updated = await request(app).put(`/api/guardian/rule-groups/${id}`).send({ name: 'Other group', is_enabled: false })
+      const deleted = await request(app).delete(`/api/guardian/rule-groups/${id}`)
+      expect(updated.status).toBe(400)
+      expect(deleted.status).toBe(400)
+      expect(updated.body.message).toMatch(/Server Settings/)
+      expect(mockUpdate).not.toHaveBeenCalled()
+      expect(mockDelete).not.toHaveBeenCalled()
+    })
+
+    it.each(['/rules', '/rules/bulk'])('rejects regex insertion into system group through %s', async path => {
+      const res = await request(app).post(`/api/guardian${path}`)
+        .send({ group_id: IMAGE_SPAM_GROUP_ID, pattern: 'spam', patterns: ['spam'] })
+      expect(res.status).toBe(400)
+      expect(res.body.message).toMatch(/does not accept regex/)
+      expect(mockInsert).not.toHaveBeenCalled()
+    })
+  })
 
   describe('POST /servers/channels/sync metadata writes', () => {
     const existing = {
@@ -528,6 +549,47 @@ describe('Guardian Routes', () => {
   // ─── Notification Channels ────────────────────────────────
 
   describe('PUT /servers/:guildId/notification-channels', () => {
+    it.each(['true', 1, null])('rejects non-boolean image_spam_enabled %s', async value => {
+      const res = await request(app)
+        .put('/api/guardian/servers/123456789012345678/notification-channels')
+        .send({ image_spam_enabled: value })
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/image_spam_enabled/)
+      expect(mockUpsert).not.toHaveBeenCalled()
+    })
+
+    it.each([0, 2419201, 1.5, '60', null])('rejects invalid image spam timeout %s', async value => {
+      const res = await request(app)
+        .put('/api/guardian/servers/123456789012345678/notification-channels')
+        .send({ image_spam_timeout_seconds: value })
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/image_spam_timeout_seconds/)
+    })
+
+    it.each([1, 60, 2419200])('persists the image spam toggle and timeout %s without overwriting channels', async duration => {
+      mockSingle.mockResolvedValueOnce({
+        data: { image_spam_enabled: true, image_spam_timeout_seconds: duration }, error: null,
+      })
+      const res = await request(app)
+        .put('/api/guardian/servers/123456789012345678/notification-channels')
+        .send({ image_spam_enabled: true, image_spam_timeout_seconds: duration })
+      expect(res.status).toBe(200)
+      expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({
+        guild_id: '123456789012345678', image_spam_enabled: true, image_spam_timeout_seconds: duration,
+      }), { onConflict: 'guild_id' })
+      expect(mockUpsert.mock.calls[0][0]).not.toHaveProperty('actions_log_channel_id')
+      expect(res.body.image_spam_enabled).toBe(true)
+    })
+
+    it('requires moderator access to change image spam settings', async () => {
+      mockUserRoles = ['user']
+      const res = await request(app)
+        .put('/api/guardian/servers/123456789012345678/notification-channels')
+        .send({ image_spam_enabled: true })
+      expect(res.status).toBe(403)
+      expect(mockUpsert).not.toHaveBeenCalled()
+    })
+
     it('rejects invalid guild snowflake', async () => {
       const res = await request(app)
         .put('/api/guardian/servers/abc/notification-channels')
@@ -574,6 +636,45 @@ describe('Guardian Routes', () => {
       expect(res.status).toBe(400)
     })
 
+    describe('image spam dashboard filters', () => {
+      it.each(['0', '1'])('maps legacy image spam filters to the persisted group (count_only=%s)', async countOnly => {
+        const res = await request(app).get('/api/guardian/flagged')
+          .query({ group_id: 'image-spam', count_only: countOnly })
+        expect(res.status).toBe(200)
+        expect(mockEq).toHaveBeenCalledWith('matched_rule_group_id', IMAGE_SPAM_GROUP_ID)
+        expect(mockEq).not.toHaveBeenCalledWith('matched_rule_group_id', 'image-spam')
+      })
+
+      it('filters unique-user statistics by image spam', async () => {
+        const res = await request(app).get('/api/guardian/stats').query({ group_id: 'image-spam' })
+        expect(res.status).toBe(200)
+        expect(mockEq).toHaveBeenCalledWith('matched_rule_group_id', IMAGE_SPAM_GROUP_ID)
+        expect(mockEq).not.toHaveBeenCalledWith('matched_rule_group_id', 'image-spam')
+      })
+
+      it('keeps image spam statistics separate from deleted rule groups', async () => {
+        mockSelect.mockImplementation(function (this: ReturnType<typeof createChain>, columns: string) {
+          if (columns === 'matched_rule_group_id, matched_rule_group_name') {
+            return { gte: async () => ({ data: [
+              { matched_rule_group_id: IMAGE_SPAM_GROUP_ID, matched_rule_group_name: 'Cross-channel image spam' },
+              { matched_rule_group_id: null, matched_rule_group_name: 'Old deleted group' },
+            ], error: null }) }
+          }
+          return this
+        })
+        try {
+          const res = await request(app).get('/api/guardian/stats')
+          expect(res.status).toBe(200)
+          expect(res.body.flaggedByGroup).toEqual(expect.arrayContaining([
+            { groupId: IMAGE_SPAM_GROUP_ID, groupName: 'Cross-channel image spam', count: 1 },
+            { groupId: 'unknown', groupName: 'Old deleted group', count: 1 },
+          ]))
+        } finally {
+          mockSelect.mockReturnThis()
+        }
+      })
+    })
+
     it('returns null channels when no config exists', async () => {
       mockMaybeSingle.mockResolvedValueOnce({ data: null, error: null })
       const res = await request(app)
@@ -581,6 +682,18 @@ describe('Guardian Routes', () => {
       expect(res.status).toBe(200)
       expect(res.body.actions_log_channel_id).toBeNull()
       expect(res.body.user_feedback_channel_id).toBeNull()
+      expect(res.body.image_spam_enabled).toBe(false)
+      expect(res.body.image_spam_timeout_seconds).toBe(60)
+    })
+
+    it('returns saved image spam settings', async () => {
+      mockMaybeSingle.mockResolvedValueOnce({
+        data: { image_spam_enabled: true, image_spam_timeout_seconds: 300 }, error: null,
+      })
+      const res = await request(app).get('/api/guardian/servers/123456789012345678/notification-channels')
+      expect(res.status).toBe(200)
+      expect(res.body.image_spam_enabled).toBe(true)
+      expect(res.body.image_spam_timeout_seconds).toBe(300)
     })
   })
 
@@ -635,6 +748,24 @@ describe('Guardian Routes', () => {
       expect(totalFlagged).toBe(3)
       // Two unique users in the same bucket
       expect(totalUsers).toBe(2)
+    })
+
+    it('labels custom daily buckets with full ISO bucket-start instants reaching until', async () => {
+      mockLte.mockResolvedValueOnce({ data: [], error: null })
+      mockLte.mockResolvedValueOnce({ data: [], error: null })
+      // since = a client-local midnight expressed in UTC (e.g. UTC+2 browser)
+      const since = '2026-10-18T22:00:00.000Z'
+      const until = '2026-11-02T07:30:00.000Z'
+      const res = await request(app).get('/api/guardian/timeseries').query({ since, until })
+      expect(res.status).toBe(200)
+      expect(res.body.mode).toBe('daily')
+      expect(res.body.buckets).toHaveLength(15)
+      expect(res.body.buckets[0].time).toBe(since)
+      // The last bucket must contain `until` so "today" is never cut off
+      const lastStart = new Date(res.body.buckets[14].time).getTime()
+      const untilMs = new Date(until).getTime()
+      expect(lastStart).toBeLessThanOrEqual(untilMs)
+      expect(lastStart + 24 * 60 * 60 * 1000).toBeGreaterThan(untilMs)
     })
 
     it('returns 500 when scanned query errors', async () => {

@@ -70,6 +70,35 @@ export function buildCustomMailboxFilter(name: string, userTagIds: string[]): Ma
   }
 }
 
+export function restoreMailboxShowAllFilter({
+  state,
+  userTagIds,
+  primaryFilterId,
+}: {
+  state: MailboxFilterState
+  userTagIds: string[]
+  primaryFilterId: string | null
+}): MailboxFilterState {
+  const defaultFilter = buildDefaultMailboxFilterState(userTagIds).filters[0]
+  const filters = [...state.filters]
+  const defaultFilterIndex = filters.findIndex((filter) => filter.id === MAILBOX_DEFAULT_FILTER_ID)
+
+  if (defaultFilterIndex === -1) {
+    if (filters.length >= MAILBOX_MAX_FILTERS) {
+      let removableIndex = filters.length - 1
+      while (removableIndex >= 0 && filters[removableIndex].id === primaryFilterId) {
+        removableIndex -= 1
+      }
+      if (removableIndex >= 0) filters.splice(removableIndex, 1)
+    }
+    filters.unshift(defaultFilter)
+  } else if (filters[defaultFilterIndex].name !== defaultFilter.name) {
+    filters[defaultFilterIndex] = defaultFilter
+  }
+
+  return { filters, activeFilterId: MAILBOX_DEFAULT_FILTER_ID }
+}
+
 export function canDeleteMailboxFilter(state: MailboxFilterState): boolean {
   return state.filters.length > 1
 }

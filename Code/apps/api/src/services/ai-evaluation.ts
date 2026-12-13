@@ -18,8 +18,8 @@ function getSigningKey(): string {
   return process.env.JWT_SECRET || processFallbackKey
 }
 
-function sign(payload: string): string {
-  return createHmac('sha256', getSigningKey()).update(`ai-retry:${payload}`).digest('base64url')
+function sign(payload: string, purpose = 'ai-retry'): string {
+  return createHmac('sha256', getSigningKey()).update(`${purpose}:${payload}`).digest('base64url')
 }
 
 function pruneConsumedNonces(now: number): void {
@@ -62,6 +62,62 @@ export function consumeAiRetryToken(token: unknown, userId: string, now = Date.n
   if (consumedNonces.has(n)) return false
   consumedNonces.set(n, e)
   return true
+}
+
+// --- Signed AI proposals -------------------------------------------------------
+// An AI-proposed change is returned to the client as a signed token. Approving
+// it sends the token back, so the server applies exactly what was proposed (and
+// shown) to the same user, within the TTL, at most once.
+
+export const AI_PROPOSAL_TOKEN_TTL_MS = 10 * 60 * 1000
+const AI_PROPOSAL_PURPOSE = 'ai-proposal'
+
+export function issueAiProposalToken(userId: string, proposal: Record<string, unknown>, now = Date.now()): string {
+  const payload = Buffer.from(JSON.stringify({
+    u: userId,
+    e: now + AI_PROPOSAL_TOKEN_TTL_MS,
+    n: randomBytes(12).toString('base64url'),
+    p: proposal,
+  })).toString('base64url')
+  return `${payload}.${sign(payload, AI_PROPOSAL_PURPOSE)}`
+}
+
+export interface VerifiedAiProposal {
+  nonce: string
+  expiresAt: number
+  proposal: Record<string, unknown>
+}
+
+/** Verify a proposal token without burning it. Returns null for forged, expired, foreign, or used tokens. */
+export function verifyAiProposalToken(token: unknown, userId: string, now = Date.now()): VerifiedAiProposal | null {
+  if (typeof token !== 'string' || token.length > 4096) return null
+  const [payload, signature, extra] = token.split('.')
+  if (!payload || !signature || extra !== undefined) return null
+
+  const expected = Buffer.from(sign(payload, AI_PROPOSAL_PURPOSE))
+  const provided = Buffer.from(signature)
+  if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) return null
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'))
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object') return null
+  const { u, e, n, p } = parsed as { u?: unknown; e?: unknown; n?: unknown; p?: unknown }
+  if (u !== userId || typeof e !== 'number' || typeof n !== 'string') return null
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return null
+  if (e <= now) return null
+
+  pruneConsumedNonces(now)
+  if (consumedNonces.has(n)) return null
+  return { nonce: n, expiresAt: e, proposal: p as Record<string, unknown> }
+}
+
+/** Mark an applied proposal as used so it cannot be applied again. */
+export function consumeAiProposal(verified: VerifiedAiProposal): void {
+  consumedNonces.set(verified.nonce, verified.expiresAt)
 }
 
 /** Normalise client-supplied evaluation feedback; returns null when absent or empty. */

@@ -415,6 +415,12 @@ export async function mergeAccounts(
     if (sourceUser.feedback_status_order) {
       updates.feedback_status_order = sourceUser.feedback_status_order
     }
+    if (sourceUser.ai_feedback_status_order) {
+      updates.ai_feedback_status_order = sourceUser.ai_feedback_status_order
+    }
+    if (sourceUser.ai_feedback_page_size != null) {
+      updates.ai_feedback_page_size = sourceUser.ai_feedback_page_size
+    }
   }
 
   // 15b. Smart-merge theme_preferences ─────────────────────────────

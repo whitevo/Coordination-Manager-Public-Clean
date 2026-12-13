@@ -244,11 +244,27 @@ export function requestPinMailboxToQuickMenu(): void {
 
 export const MAILBOX_NOTIFICATION_FLAG_EVENT = 'mailbox-notification-flag'
 const MAILBOX_NOTIFICATION_FLAG_KEY_PREFIX = 'mailbox:has-new-notification:v1:'
-const MAILBOX_NOTIFICATION_ELIGIBILITY_KEY_PREFIX = 'mailbox:notification-eligibility:v1:'
-const MAILBOX_NOTIFICATION_ELIGIBILITY_MAX = 1000
+const MAILBOX_NOTIFICATION_VISIT_KEY_PREFIX = 'mailbox:notification-visit:v1:'
 
 export function buildMailboxNotificationFlagKey(userKey: string): string {
   return `${MAILBOX_NOTIFICATION_FLAG_KEY_PREFIX}${userKey}`
+}
+
+export function readMailboxNotificationVisit(userKey: string): string | null {
+  try {
+    const value = window.localStorage.getItem(`${MAILBOX_NOTIFICATION_VISIT_KEY_PREFIX}${userKey}`)
+    return value && Number.isFinite(Date.parse(value)) ? value : null
+  } catch {
+    return null
+  }
+}
+
+export function writeMailboxNotificationVisit(userKey: string, value: string): void {
+  try {
+    window.localStorage.setItem(`${MAILBOX_NOTIFICATION_VISIT_KEY_PREFIX}${userKey}`, value)
+  } catch (error) {
+    console.warn('[Mailbox] Could not save notification visit time:', error)
+  }
 }
 
 export function readMailboxNotificationFlag(storageKey: string): boolean {
@@ -290,56 +306,11 @@ export function writeMailboxNotificationFlag(storageKey: string, value: boolean)
 /**
  * Fired by the background `/notifications/check` poll when the SERVER reports mail that the
  * currently loaded inbox list may not contain yet. Separate from
- * MAILBOX_NOTIFICATION_FLAG_EVENT, which the Mailbox page itself also emits while deriving the
- * badge from already-loaded messages -- listening to that one would re-fetch in a loop.
+ * MAILBOX_NOTIFICATION_FLAG_EVENT, which also fires when the badge is cleared.
  */
 export const MAILBOX_REMOTE_NEW_MAIL_EVENT = 'mailbox-remote-new-mail'
 
 export function announceRemoteNewMail(): void {
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent(MAILBOX_REMOTE_NEW_MAIL_EVENT))
-}
-
-/**
- * Per-message "did this message currently qualify for a notification" record, so a message that
- * starts matching (e.g. manually marked unread again, or a tag rule changes) is detected the same
- * way a brand-new message is -- a plain "have we ever seen this id" set would permanently ignore
- * a message the moment it is first loaded, even if its state later starts matching the rules.
- */
-export function readMailboxNotificationEligibility(userKey: string): Map<string, boolean> {
-  if (typeof window === 'undefined') return new Map()
-  try {
-    const stored = window.localStorage.getItem(
-      `${MAILBOX_NOTIFICATION_ELIGIBILITY_KEY_PREFIX}${userKey}`
-    )
-    const parsed: unknown = stored ? JSON.parse(stored) : []
-    if (!Array.isArray(parsed)) return new Map()
-    const entries = parsed.filter(
-      (entry): entry is [string, boolean] =>
-        Array.isArray(entry) &&
-        entry.length === 2 &&
-        typeof entry[0] === 'string' &&
-        typeof entry[1] === 'boolean'
-    )
-    return new Map(entries)
-  } catch {
-    return new Map()
-  }
-}
-
-/** Caps the stored map so it cannot grow unbounded across a long-lived mailbox. */
-export function writeMailboxNotificationEligibility(
-  userKey: string,
-  eligibility: Map<string, boolean>
-): void {
-  if (typeof window === 'undefined') return
-  try {
-    const capped = Array.from(eligibility.entries()).slice(-MAILBOX_NOTIFICATION_ELIGIBILITY_MAX)
-    window.localStorage.setItem(
-      `${MAILBOX_NOTIFICATION_ELIGIBILITY_KEY_PREFIX}${userKey}`,
-      JSON.stringify(capped)
-    )
-  } catch {
-    // Local storage can be unavailable (private mode / quota); eligibility will be re-baselined next load.
-  }
 }

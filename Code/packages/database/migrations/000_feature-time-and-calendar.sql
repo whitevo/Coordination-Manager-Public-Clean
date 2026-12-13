@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS public.user_events (
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
 
   -- Where the event came from
-  source_type TEXT NOT NULL CHECK (source_type IN ('manual', 'google_oauth', 'google_public_url', 'coordination_calendar')),
+  source_type TEXT NOT NULL CHECK (source_type IN ('manual', 'google_oauth', 'google_public_url', 'coordination_calendar', 'discord_events')),
   -- For imported events: the calendar_source id or coordination calendar hash
   source_id TEXT,
   -- Original external event UID (for de-duplication on re-import)

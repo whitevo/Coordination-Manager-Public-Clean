@@ -5,7 +5,9 @@ import { MemoryRouter } from 'react-router-dom'
 import GuardianPage from '../GuardianPage'
 
 const mockGet = vi.hoisted(() => vi.fn())
-vi.mock('../../lib/api-client', () => ({ apiClient: { get: mockGet } }))
+const mockPut = vi.hoisted(() => vi.fn())
+const IMAGE_SPAM_GROUP_ID = 'a0420000-0000-4000-8000-000000000001'
+vi.mock('../../lib/api-client', () => ({ apiClient: { get: mockGet, put: mockPut }, dedupedGet: mockGet }))
 vi.mock('../../contexts/AuthContext', () => ({
   useAuth: () => ({ isAuthenticated: true, isLoading: false }),
 }))
@@ -80,6 +82,96 @@ describe('Guardian settings-skipped message filter', () => {
     mockGet.mockReset()
     mockGet.mockImplementation(async (url: string) => respond(url))
   })
+
+  describe('Guardian cross-channel image spam settings', () => {
+    const settingsUrl = '/api/guardian/servers/123456789012345678/notification-channels'
+    const config = {
+      actions_log_channel_id: '223456789012345678',
+      user_feedback_channel_id: null,
+      image_spam_enabled: false,
+      image_spam_timeout_seconds: 60,
+    }
+
+    beforeEach(() => {
+      mockGet.mockReset()
+      mockPut.mockReset()
+      mockPut.mockResolvedValue({ data: config })
+      mockGet.mockImplementation(async (url: string) => {
+        if (url === '/api/guardian/servers') return { data: { servers: [
+          { guild_id: '123456789012345678', guild_name: 'Example server', roles: [] },
+        ] } }
+        if (url === '/api/guardian/servers/channels') return { data: { servers: [] } }
+        if (url === settingsUrl) return { data: config }
+        return respond(url)
+      })
+    })
+    afterEach(cleanup)
+
+    async function openSettings() {
+      render(<MemoryRouter initialEntries={['/guardian?tab=server-settings']}><GuardianPage /></MemoryRouter>)
+      fireEvent.click(await screen.findByRole('button', { name: /Example server/ }))
+      return screen.findByRole('switch', { name: /Enable cross-channel image spam protection/ })
+    }
+
+    it('loads default-off protection and saves the toggle/duration while preserving channels', async () => {
+      const toggle = await openSettings()
+      await waitFor(() => expect(toggle).not.toBeDisabled())
+      expect(toggle).not.toBeChecked()
+      expect(screen.getByRole('spinbutton', { name: /Image spam timeout/ })).toHaveValue(60)
+      fireEvent.click(toggle)
+      fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '300' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save server settings' }))
+      await screen.findByText('Server settings saved.')
+      expect(mockPut).toHaveBeenCalledWith(settingsUrl, { ...config, image_spam_enabled: true, image_spam_timeout_seconds: 300 })
+    })
+
+    it('does not replace a failed settings read with editable defaults and supports retry', async () => {
+      mockGet.mockReset()
+      let reads = 0
+      mockGet.mockImplementation(async (url: string) => {
+        if (url === settingsUrl) {
+          if (++reads === 1) throw new Error('Network error')
+          return { data: { ...config, image_spam_enabled: true } }
+        }
+        if (url === '/api/guardian/servers') return { data: { servers: [
+          { guild_id: '123456789012345678', guild_name: 'Example server', roles: [] },
+        ] } }
+        if (url === '/api/guardian/servers/channels') return { data: { servers: [] } }
+        return respond(url)
+      })
+      const toggle = await openSettings()
+      await screen.findByRole('alert')
+      expect(toggle).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Save server settings' })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry settings' }))
+      await waitFor(() => expect(toggle).toBeChecked())
+      expect(toggle).not.toBeDisabled()
+    })
+
+    it('preserves unsaved settings when saving fails', async () => {
+      mockPut.mockRejectedValueOnce(new Error('Save unavailable'))
+      const toggle = await openSettings()
+      await waitFor(() => expect(toggle).not.toBeDisabled())
+      fireEvent.click(toggle)
+      fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '120' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save server settings' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('Save unavailable')
+      expect(toggle).toBeChecked()
+      expect(screen.getByRole('spinbutton')).toHaveValue(120)
+      expect(screen.queryByText('Server settings saved.')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Save server settings' }))
+      await screen.findByText('Server settings saved.')
+    })
+
+    it('rejects an invalid timeout before sending an update', async () => {
+      const toggle = await openSettings()
+      await waitFor(() => expect(toggle).not.toBeDisabled())
+      fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '0' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save server settings' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('whole number')
+      expect(mockPut).not.toHaveBeenCalled()
+    })
+  })
   afterEach(cleanup)
 
   it('defaults to hiding skips in both data and count requests', async () => {
@@ -92,6 +184,70 @@ describe('Guardian settings-skipped message filter', () => {
     expect(requests).toHaveLength(2)
     expect(requests.every(url => url.searchParams.get('include_skipped') === '0')).toBe(true)
     expect(requests.some(url => url.searchParams.get('count_only') === '1')).toBe(true)
+  })
+
+  it('supports the image spam category without needing a saved regex rule group', async () => {
+    await renderDashboard()
+    const option = screen.getByRole('option', { name: 'Cross-channel image spam' })
+    const select = option.closest('select')
+    expect(select).not.toBeNull()
+    fireEvent.change(select!, { target: { value: IMAGE_SPAM_GROUP_ID } })
+    await waitFor(() => expect(mockGet.mock.calls.some(([url]) =>
+      String(url).includes('/api/guardian/flagged?') && String(url).includes(`group_id=${IMAGE_SPAM_GROUP_ID}`))).toBe(true))
+  })
+
+  it('does not duplicate the category when the persisted system group is loaded', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/api/guardian/rule-groups') {
+        return { data: { groups: [{ id: IMAGE_SPAM_GROUP_ID, name: 'Cross-channel image spam' }] } }
+      }
+      return respond(url)
+    })
+    await renderDashboard()
+    expect(screen.getAllByRole('option', { name: 'Cross-channel image spam' })).toHaveLength(1)
+  })
+
+  it.each([IMAGE_SPAM_GROUP_ID, null])('shows a distinct image badge and trigger explanation for group %s', async groupId => {
+    const row = {
+      id: 'image-flag', guild_id: 'guild-1', guild_name: 'Example server',
+      channel_id: 'channel-1', channel_name: 'general', message_id: 'image-message',
+      author_id: 'user-1', author_username: 'Example member', author_display_name: null,
+      content: 'Image message', referenced_content: null,
+      matched_rule_group_id: groupId, matched_rule_group_name: 'Cross-channel image spam',
+      matched_pattern: 'Byte-identical images in multiple channels within 60 seconds',
+      matched_text: 'SHA-256: abc', source_type: 'embed', action_taken: 'flagged,deleted,timeout',
+      flagged_at: '2026-10-04T19:00:00Z',
+    }
+    mockGet.mockImplementation(async (url: string) => {
+      const parsed = new URL(url, 'http://localhost')
+      if (parsed.pathname === '/api/guardian/flagged') return { data: { flagged: [row], total: 1 } }
+      return respond(url)
+    })
+    render(<MemoryRouter><GuardianPage /></MemoryRouter>)
+    const badge = await screen.findByText('Image spam')
+    expect(badge.querySelector('svg')).toHaveAttribute('aria-hidden', 'true')
+    expect(screen.getByTitle(/Cross-channel image spam: Identical image/)).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Image message'))
+    expect(screen.getByText('Identical image posted across multiple channels within 60 seconds.')).toBeInTheDocument()
+    expect(screen.getByTitle('User was temporarily muted (Discord timeout)')).toBeInTheDocument()
+  })
+
+  it('shows the system group as identification-only and navigates to per-server settings', async () => {
+    mockGet.mockImplementation(async (url: string) => {
+      if (url === '/api/guardian/rule-groups') return { data: { groups: [{
+        id: IMAGE_SPAM_GROUP_ID, name: 'Cross-channel image spam', is_enabled: true,
+        guardian_rules: [{ count: 0 }],
+      }] } }
+      if (url === '/api/guardian/servers' || url === '/api/guardian/servers/channels') return { data: { servers: [] } }
+      return respond(url)
+    })
+    render(<MemoryRouter initialEntries={['/guardian?tab=configuration']}><GuardianPage /></MemoryRouter>)
+    await screen.findByText('System detector')
+    expect(screen.queryByRole('button', { name: 'Delete group' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: /Cross-channel image spam enabled/ })).not.toBeInTheDocument()
+    expect(screen.queryByText('No rules in this group yet')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Configure in Server Settings' }))
+    await screen.findByText('No servers found. The bot will sync server roles automatically when it connects to Discord.')
   })
 
   it('includes skipped rows with explicit reasons and restores the default when cleared', async () => {

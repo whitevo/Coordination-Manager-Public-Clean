@@ -135,6 +135,50 @@ Choose an actions log channel for bot moderation actions and a user feedback cha
 
 Keep these channels private to the moderation team. User reactions can include the member's Discord ID, username, server, channel, and the flagged content needed for review.
 
+### Cross-channel image spam
+
+Expand a server in **Server Settings**, enable **Cross-channel image spam**, choose
+the timeout duration in seconds, and select **Save server settings**. Protection
+is off by default for every server. Settings can take up to 60 seconds to reach
+the bot.
+
+When one user posts a byte-identical image attachment in at least two distinct
+monitored channels of that server within a rolling 60-second window, Guardian
+deletes all matching messages, including the first, and applies a Discord timeout
+(60 seconds by default, configurable from 1 second to 28 days). Whole messages
+are deleted, including accompanying text and other attachments. Ignored roles
+and disabled channels remain exempt; different users and servers are never
+combined. New image attachments added through recent message edits are included.
+Repeated gateway events do not count as additional posts.
+
+Images are compared using SHA-256 of the original bytes, so separate uploads with
+different Discord attachment IDs still match. Resized, recompressed, or otherwise
+modified images do not match merely because they look alike. Only image
+attachments hosted on Discord's attachment CDN, up to 10 MiB each, are inspected;
+image links, embeds, forwarded snapshots, and larger files are not included.
+Downloads are streamed, limited to four concurrent requests, and have a
+five-second deadline including queue time. Inspection and moderation failures
+are reported in the System Log.
+
+The bot needs **Manage Messages**, **Read Message History**, and **Moderate
+Members**, and Discord's role hierarchy still applies. Flags, successful actions,
+failures, user DMs, and moderator undo use the existing Guardian workflow.
+Tracking is in memory for the recent window and resets on a bot restart or leader
+failover; there is no historical image sweep. Later copies in the same burst
+are deleted without repeatedly extending the timeout.
+An existing longer Discord timeout is not shortened, and an enabled matching
+regex rule with a longer timeout retains its stronger action.
+
+Image spam flags use the dedicated **Cross-channel image spam** system rule
+group. The Flagged Messages table shows an image icon and **Image spam** badge;
+hover over it or expand the message to read the trigger explanation. Select
+**Cross-channel image spam** in Category to isolate these flags and statistics.
+Bot action notifications and author DMs also explicitly identify image spam.
+The group appears in Configuration as a system detector, not an editable regex
+group; use **Configure in Server Settings** for the actual per-server controls.
+Migration 043 associates previously logged image spam flags and actions with
+this group while retaining their original outcomes, timestamps, and undo history.
+
 ## Channel Settings
 
 Channel Settings controls where Guardian scans messages. Sync Channels refreshes the channel list from Discord. Disable monitoring for channels that should not be scanned, such as read-only announcements, bot commands, or internal administration channels.

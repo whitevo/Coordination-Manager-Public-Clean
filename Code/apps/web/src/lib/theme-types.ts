@@ -79,7 +79,7 @@ export interface AiModelOption {
 /** AI settings embedded inside theme_preferences JSONB */
 export interface AiSettings {
   preferredModel: AiModelId
-  /** Oversight/admin users can enable the sentiment analysis tool on AI chat */
+  /** Oversight tools default on for non-traveler users; false is an explicit opt-out. */
   sentimentToolEnabled?: boolean
   /** Per-data-source permissions for the Time Management assistant. Defaults off. */
   timeManagementAiAccess?: Record<string, boolean>

@@ -77,6 +77,19 @@ export interface MailboxAssistantOpenEmailInput extends MailboxAssistantMessageI
   body_text?: string | null
 }
 
+export interface MailboxAssistantThreadViewSettings {
+  sameNameAndEmail: boolean
+  sameNameAndEmailDays: number
+  sameNameWithoutReply: boolean
+  sameNameWithoutReplyDays: number
+  sameNameWithinSevenDays: boolean
+  sameNameWithinDays: number
+  sameEmailWithoutReply: boolean
+  sameEmailWithoutReplyDays: number
+  sameEmailWithinSevenDays: boolean
+  sameEmailWithinDays: number
+}
+
 export interface MailboxAssistantStateInput {
   openEmail: MailboxAssistantOpenEmailInput | null
   visibleMessages: MailboxAssistantMessageInput[]
@@ -84,6 +97,7 @@ export interface MailboxAssistantStateInput {
   draft: AutomationRuleDefinition | null
   savedRules: MailboxAssistantSavedRule[]
   connectedAccounts?: MailboxAssistantAccount[]
+  threadViewSettings?: MailboxAssistantThreadViewSettings | null
 }
 
 export interface MailboxAssistantState {
@@ -94,6 +108,7 @@ export interface MailboxAssistantState {
   currentDraft: AutomationRuleDefinition | null
   savedRules: MailboxAssistantSavedRule[]
   connectedAccounts: MailboxAssistantAccount[]
+  threadViewSettings: MailboxAssistantThreadViewSettings | null
   capabilities: {
     fields: AutomationFieldId[]
     actions: AutomationActionType[]
@@ -156,6 +171,7 @@ export function buildMailboxAssistantState(input: MailboxAssistantStateInput): M
       provider: account.provider,
       identity_group: account.identity_group,
     })),
+    threadViewSettings: input.threadViewSettings ?? null,
     capabilities: {
       fields: Object.keys(AUTOMATION_FIELD_LABELS) as AutomationFieldId[],
       actions: [...EXECUTABLE_AUTOMATION_ACTIONS],

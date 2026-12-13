@@ -1,0 +1,7 @@
+- dialog "Event created, but hidden from your current view":
+  - heading "Event created, but hidden from your current view" [level=2]
+  - paragraph: "\"Hidden event\" was saved to Calendar Mode \"Main\". Network: Secret Swarm. View status: Hide. Show Only Public is enabled and this event is private. These choices change your view only, not the event or its publication status."
+  - button "Pin network Keep this network visible alongside your other networks."
+  - button "Show only this network Focus this network and remove other Pin and Only view settings."
+  - button "Show private events Turn off Show Only Public without publishing your event."
+  - button "Keep current view"

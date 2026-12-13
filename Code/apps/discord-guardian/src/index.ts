@@ -39,6 +39,10 @@ import { RetryBackoff } from './retry-backoff.js'
 import { BanRegistryWorker, BAN_WORKER_INTERVAL_MS } from './ban-registry.js'
 import { BanPreviewWorker } from './ban-preview.js'
 import {
+  DiscordImageHasher, ImageSpamTracker, isImageAttachment, needsImageSpamTimeout,
+  imageSpamMatch, IMAGE_SPAM_GROUP_ID, IMAGE_SPAM_EXPLANATION, IMAGE_SPAM_WINDOW_MS, type ImagePost,
+} from './image-spam.js'
+import {
   getSettingsSkipReason,
   isRecentContentEdit,
   isWithinHistoryWindow,
@@ -87,10 +91,20 @@ interface GuildNotificationConfig {
   actionsLogChannelId: string | null
   userFeedbackChannelId: string | null
   defaultMonitorNewChannels: boolean
+  imageSpamEnabled: boolean
+  imageSpamTimeoutSeconds: number
 }
 let guildNotificationConfig: Map<string, GuildNotificationConfig> = new Map()
 let lastNotificationConfigRefresh = 0
 const NOTIFICATION_CONFIG_REFRESH_INTERVAL = 60_000 // 60 seconds
+
+interface GuardianImagePost extends ImagePost {
+  message: Message
+  attachmentHashes: Map<string, string>
+  isEdit: boolean
+}
+const imageHasher = new DiscordImageHasher()
+const imageSpamTracker = new ImageSpamTracker<GuardianImagePost>()
 
 // Best-effort in-memory dedupe for rapid duplicate gateway events.
 const FEEDBACK_DEDUPE_WINDOW_MS = 30_000
@@ -142,6 +156,7 @@ async function refreshRules(): Promise<boolean> {
       .from('guardian_rule_groups')
       .select('id, name, is_enabled, action_delete_message, action_timeout_member, action_timeout_duration, action_ban_member')
       .eq('is_enabled', true)
+      .neq('id', IMAGE_SPAM_GROUP_ID)
 
     if (groupsError) {
       console.error('Failed to load rule groups:', groupsError.message)
@@ -357,7 +372,7 @@ async function refreshNotificationConfig(): Promise<boolean> {
   try {
     const { data, error } = await supabase
       .from('guardian_bot_config')
-      .select('guild_id, actions_log_channel_id, user_feedback_channel_id, default_monitor_new_channels')
+      .select('guild_id, actions_log_channel_id, user_feedback_channel_id, default_monitor_new_channels, image_spam_enabled, image_spam_timeout_seconds')
 
     if (error) {
       console.error('Failed to load notification config:', error.message)
@@ -370,7 +385,12 @@ async function refreshNotificationConfig(): Promise<boolean> {
         actionsLogChannelId: row.actions_log_channel_id || null,
         userFeedbackChannelId: row.user_feedback_channel_id || null,
         defaultMonitorNewChannels: row.default_monitor_new_channels !== false,
+        imageSpamEnabled: row.image_spam_enabled === true,
+        imageSpamTimeoutSeconds: row.image_spam_timeout_seconds ?? 60,
       })
+    }
+    for (const guildId of guildNotificationConfig.keys()) {
+      if (!next.get(guildId)?.imageSpamEnabled) imageSpamTracker.clearGuild(guildId)
     }
     guildNotificationConfig = next
     lastNotificationConfigRefresh = Date.now()
@@ -389,7 +409,13 @@ async function ensureNotificationConfig(): Promise<void> {
 }
 
 function getNotificationConfig(guildId: string): GuildNotificationConfig {
-  return guildNotificationConfig.get(guildId) || { actionsLogChannelId: null, userFeedbackChannelId: null, defaultMonitorNewChannels: true }
+  return guildNotificationConfig.get(guildId) || {
+    actionsLogChannelId: null,
+    userFeedbackChannelId: null,
+    defaultMonitorNewChannels: true,
+    imageSpamEnabled: false,
+    imageSpamTimeoutSeconds: 60,
+  }
 }
 
 /**
@@ -1113,6 +1139,92 @@ async function executeBan(message: Message, match: MatchResult): Promise<boolean
   }
 }
 
+async function processImageSpam(message: Message, options: { isEdit?: boolean; ruleMatch?: MatchResult | null } = {}): Promise<void> {
+  const { isEdit = false, ruleMatch } = options
+  if (!message.guildId) return
+  const timestamp = isEdit ? message.editedTimestamp : message.createdTimestamp
+  if (timestamp === null || Date.now() - timestamp > IMAGE_SPAM_WINDOW_MS || timestamp > Date.now()) return
+  const attachments = [...message.attachments.values()].filter(isImageAttachment)
+  if (!attachments.length) return
+  await ensureNotificationConfig()
+  let config = getNotificationConfig(message.guildId)
+  if (!config.imageSpamEnabled) return
+
+  const hashes: string[] = []
+  const attachmentHashes = new Map<string, string>()
+  await Promise.all(attachments.map(async attachment => {
+    try {
+      const hash = await imageHasher.hash(attachment)
+      hashes.push(hash)
+      attachmentHashes.set(attachment.id, hash)
+    } catch (error) {
+      const reason = (error instanceof Error ? error.message : String(error)).replace(/[\r\n]/g, ' ').slice(0, 200)
+      console.error(`[image-spam] Cannot inspect attachment ${attachment.id} in message ${message.id}: ${reason}`)
+      await recordActionLog(message, imageSpamMatch(config.imageSpamTimeoutSeconds, false), 'flag', {
+        success: false, failureReason: reason,
+      })
+    }
+  }))
+  config = getNotificationConfig(message.guildId)
+  if (!isLeader() || !config.imageSpamEnabled || messageSettingsSkipReason(message)) return
+  const incident = imageSpamTracker.record({
+    guildId: message.guildId,
+    userId: message.author.id,
+    channelId: message.channelId,
+    messageId: message.id,
+    timestamp,
+    message,
+    attachmentHashes,
+    isEdit,
+  }, hashes)
+  if (!incident) return
+
+  const timeoutSeconds = Math.max(config.imageSpamTimeoutSeconds,
+    ruleMatch?.rule.actionTimeoutMember ? ruleMatch.rule.actionTimeoutDuration : 0)
+  let timeoutApplied = !incident.timeout
+  for (const post of incident.posts) {
+    const match = imageSpamMatch(timeoutSeconds, !timeoutApplied, incident.hashes)
+    try {
+      if (!isLeader() || !getNotificationConfig(post.guildId).imageSpamEnabled) return
+      const current = await post.message.fetch(true)
+      // Never delete an unrelated replacement after an attachment edit.
+      if (messageSettingsSkipReason(current) ||
+        ![...post.attachmentHashes].some(([id, hash]) =>
+          current.attachments.has(id) && incident.hashes.includes(hash))) continue
+      if (!needsImageSpamTimeout(current.member?.communicationDisabledUntilTimestamp, timeoutSeconds)) {
+        match.rule.actionTimeoutMember = false
+        timeoutApplied = true
+      }
+      const actions = await executeActions(current, match)
+      timeoutApplied ||= actions.timedOut
+      if (!current.member && match.rule.actionTimeoutMember) {
+        await recordActionLog(current, match, 'mute', {
+          success: false, durationSeconds: timeoutSeconds,
+          failureReason: 'Discord member is unavailable for timeout',
+        })
+      }
+      await logFlaggedMessage(current, match, post.isEdit, actions.actionsTaken)
+      const { error } = await supabase.from('guardian_message_log')
+        .update({ was_flagged: true }).eq('message_id', current.id).is('skip_reason', null)
+      if (error) console.error('[image-spam] Failed to flag scanned message:', error.message)
+      if (actions.deleted) {
+        await markFlaggedDeleted(current.id, 'bot')
+        await markMessageLogDeleted(current.id, 'bot')
+      }
+      const flaggedRowId = await getFlaggedRowId(current.id, post.isEdit)
+      await notifyActionsLog(client, current, match, actions, flaggedRowId)
+      if (actions.deleted || actions.timedOut) {
+        await sendUserDeletionDM(current, match, flaggedRowId, actions)
+        if (actions.deleted) await postChannelDeletionNotice(current, match, flaggedRowId)
+      }
+    } catch (error) {
+      const reason = (error instanceof Error ? error.message : String(error)).replace(/[\r\n]/g, ' ').slice(0, 200)
+      console.error(`[image-spam] Failed to moderate message ${post.messageId}: ${reason}`)
+      await recordActionLog(post.message, match, 'delete', { success: false, failureReason: reason })
+    }
+  }
+}
+
 // ─── Deletion / DM / Channel-Notice Helpers ───────────────────────────
 
 async function markFlaggedDeleted(
@@ -1325,9 +1437,12 @@ async function sendUserDeletionDM(
 
     const embed = new EmbedBuilder()
       .setColor(0xE5A23B)
-      .setTitle(`A message you sent was flagged in ${guildName}`)
+      .setTitle(match.rule.groupId === IMAGE_SPAM_GROUP_ID
+        ? `Image spam detected in ${guildName}`
+        : `A message you sent was flagged in ${guildName}`)
       .setDescription(
         `Your message in ${channelName} matched the rule group **${match.rule.groupName}**.\n\n` +
+        (match.rule.groupId === IMAGE_SPAM_GROUP_ID ? `${IMAGE_SPAM_EXPLANATION}\n\n` : '') +
         `${actionLines.join('\n')}\n\n` +
         `Your original text is preserved below so nothing is lost. ` +
         `If this was a mistake, please react to this message:\n\n` +
@@ -1508,8 +1623,11 @@ async function notifyActionsLog(
 
     const embed = new EmbedBuilder()
       .setColor(actions.banned ? 0xDC2626 : actions.timedOut ? 0xEAB308 : 0xE5A23B)
-      .setTitle('Guardian: moderation action')
-      .setDescription(`<@${message.author.id}> (\`${message.author.username}\`) in <#${message.channelId}>`)
+      .setTitle(match.rule.groupId === IMAGE_SPAM_GROUP_ID
+        ? 'Guardian: moderation action - Image spam'
+        : 'Guardian: moderation action')
+      .setDescription(`<@${message.author.id}> (\`${message.author.username}\`) in <#${message.channelId}>` +
+        (match.rule.groupId === IMAGE_SPAM_GROUP_ID ? `\n\n${IMAGE_SPAM_EXPLANATION}` : ''))
       .addFields(
         { name: 'Rule group', value: match.rule.groupName, inline: true },
         { name: 'Source', value: match.sourceType, inline: true },
@@ -1615,6 +1733,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 
   // Periodic notification-config refresh
   setInterval(refreshNotificationConfig, NOTIFICATION_CONFIG_REFRESH_INTERVAL)
+  setInterval(() => imageSpamTracker.prune(), IMAGE_SPAM_WINDOW_MS).unref()
 
   // Re-sync guild roles & channels every 30 minutes
   setInterval(() => syncGuildRoles(readyClient), 30 * 60 * 1000)
@@ -1726,6 +1845,8 @@ client.on(Events.MessageCreate, async (message) => {
       `${message.content.slice(0, 80)}${message.content.length > 80 ? '...' : ''} ${match ? '>>> FLAGGED' : ''}`
     )
 
+    await processImageSpam(message, { ruleMatch: match })
+
     if (match) {
       console.log(
         `FLAGGED in #${message.channel.type !== ChannelType.DM && 'name' in message.channel ? message.channel.name : 'unknown'}: ` +
@@ -1812,6 +1933,11 @@ client.on(Events.MessageUpdate, async (oldMessage, newMessage) => {
       `[scan:edit] ${newMessage.author!.username} in #${'name' in newMessage.channel! ? (newMessage.channel as any).name : newMessage.channelId}: ` +
       `${(newMessage.content ?? '').slice(0, 80)}${(newMessage.content ?? '').length > 80 ? '...' : ''} ${match ? '>>> FLAGGED' : ''}`
     )
+
+    if (oldMessage.partial ||
+      [...newMessage.attachments.keys()].some(id => !oldMessage.attachments.has(id))) {
+      await processImageSpam(newMessage, { isEdit: true, ruleMatch: match })
+    }
 
     if (match) {
       console.log(

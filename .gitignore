@@ -32,6 +32,9 @@ Thumbs.db
 
 # VS Code MCP config (contains API tokens)
 .vscode/mcp.json
+
+# Local agent settings
+/.claude/settings.local.json
 .vercel
 
 # VS Code workspace files (user-specific)

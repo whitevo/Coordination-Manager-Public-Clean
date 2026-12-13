@@ -126,8 +126,8 @@ export default function UserListPage() {
   const getUserRoles = (u: UserRecord): string[] => {
     const rolesArr = Array.isArray(u.roles) && u.roles.length > 0 ? u.roles : ['user']
     const merged = new Set([...rolesArr])
-    // Add oversight if user has sentimentToolEnabled in their AI settings
-    if (u.theme_preferences?.aiSettings?.sentimentToolEnabled) {
+    // Missing preference defaults on for non-traveler accounts; preserve explicit opt-outs.
+    if (u.account_type !== 'traveler' && u.theme_preferences?.aiSettings?.sentimentToolEnabled !== false) {
       merged.add('oversight')
     }
     return Array.from(merged)

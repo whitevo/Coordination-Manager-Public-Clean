@@ -56,7 +56,7 @@ export async function loadPublicNetworkInventory(): Promise<{ sources: NetworkSo
   )
   const calendars = calendarsResult.data || []
   const googleIds = [...new Set(events
-    .filter(event => event.source_type === 'google_oauth' || event.source_type === 'google_public_url')
+    .filter(event => event.source_type === 'google_oauth' || event.source_type === 'google_public_url' || event.source_type === 'discord_events')
     .map(event => event.source_id).filter((id): id is string => Boolean(sanitizeUUID(id))))]
   const coordHashes = [...new Set(events.filter(event => event.source_type === 'coordination_calendar')
     .map(event => event.source_id).filter((id): id is string => typeof id === 'string' && id.length > 0))]

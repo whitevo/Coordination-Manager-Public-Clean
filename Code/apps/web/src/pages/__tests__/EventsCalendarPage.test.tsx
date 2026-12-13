@@ -65,6 +65,7 @@ function makeEvent(overrides: Partial<EventRecord>): EventRecord {
 
 type EventRecord = {
   id: string
+  share_id?: string
   title: string
   description: string | null
   meeting_link: string | null
@@ -169,6 +170,27 @@ describe('EventsCalendarPage network filters', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.clearAllMocks()
+  })
+
+  it('links a generated recurring Time Item to its stable public series page', async () => {
+    const originalGet = vi.mocked(apiClient.get).getMockImplementation()
+    vi.mocked(apiClient.get).mockImplementation(async (url: string) => {
+      if (url === '/api/user-events/public') {
+        return { data: { events: [makeEvent({
+          id: 'new-generated-occurrence',
+          share_id: 'stable-series-id',
+          title: 'Recurring series',
+          start_time: '2026-06-12T15:00:00Z',
+          end_time: '2026-06-12T16:00:00Z',
+        })] } }
+      }
+      if (!originalGet) throw new Error('Missing API mock')
+      return originalGet(url)
+    })
+    await renderPage()
+    await flushEffects()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Recurring series/ })) })
+    expect(screen.getByRole('link', { name: 'Meeting Page' })).toHaveAttribute('href', '/meeting/stable-series-id')
   })
 
   it('adds network chips from the visible past week and still jumps to an upcoming selected network', async () => {
@@ -421,6 +443,44 @@ describe('EventsCalendarPage shareable overlapping networks', () => {
         expect(screen.getByRole('alert')).toHaveTextContent('Database update required')
         expect(screen.getByRole('button', { name: 'Network B' })).toHaveAttribute('aria-pressed', 'true')
         expect(screen.getByRole('button', { name: 'Retry network filters' })).toBeEnabled()
+      })
+
+      it.each([
+        ['networks', 'networks', 'networks'],
+        ['mappings', 'mappings', 'direct mappings'],
+        ['rules', 'rules', 'matching rules'],
+        ['assignments', 'assignments', 'assignments and sources'],
+        ['assignments', 'sources', 'assignments and sources'],
+      ])('identifies malformed %s response field %s and preserves filters through retry', async (endpoint, field, label) => {
+        await renderPage(`?network=${sourceB}`)
+        const originalGet = vi.mocked(apiClient.get).getMockImplementation()
+        if (!originalGet) throw new Error('Missing API fixture')
+        const invalidResponses: (Record<string, unknown> | null | string)[] = [
+          null, '<html>Not JSON</html>', {}, { [field]: null }, { [field]: {} },
+        ]
+        for (const invalidData of invalidResponses) {
+          const expectedField = endpoint === 'assignments' && (!invalidData || typeof invalidData !== 'object')
+            ? 'assignments' : field
+          vi.mocked(apiClient.get).mockImplementation(async url => {
+            if (url === `/api/network-relations/${endpoint}`) return {
+              status: 200,
+              data: endpoint === 'assignments' && invalidData && typeof invalidData === 'object'
+                ? { assignments: [], sources: [], ...invalidData, [field]: invalidData[field] }
+                : invalidData,
+            }
+            return originalGet(url)
+          })
+          await act(async () => { window.dispatchEvent(new Event('focus')) })
+          expect(screen.getByRole('alert')).toHaveTextContent(`${label}, HTTP 200`)
+          expect(screen.getByRole('alert')).toHaveTextContent(`expected "${expectedField}" to be an array`)
+          expect(screen.getByRole('alert')).not.toHaveTextContent('Cannot read properties')
+          expect(screen.getByRole('button', { name: 'Network B' })).toHaveAttribute('aria-pressed', 'true')
+          expect(screen.getByRole('button', { name: /Shared meeting/ })).toBeInTheDocument()
+        }
+        vi.mocked(apiClient.get).mockImplementation(originalGet)
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry network filters' })) })
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+        expect(screen.getByRole('button', { name: 'Network B' })).toHaveAttribute('aria-pressed', 'true')
       })
 
       it.each(['invalid catalog', 'redirect cycle'])('does not replace usable filters with %s during refresh', async failure => {

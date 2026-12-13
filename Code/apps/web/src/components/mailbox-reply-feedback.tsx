@@ -31,6 +31,8 @@ export default function MailboxReplyFeedback({ instruction, subject, body }: Mai
         sentiment_valence: valence,
         sentiment_trust: trust,
         feedback_text: comment.trim() || null,
+        source_path: '/mailbox',
+        source_surface: 'mailbox_reply',
       })
       setSubmitted(true)
     } catch (err) {
@@ -53,7 +55,7 @@ export default function MailboxReplyFeedback({ instruction, subject, body }: Mai
       ) : (
         <div className="space-y-2">
           <p className="text-muted-foreground">
-            Submitting shares your AI instruction and the original generated reply with feedback reviewers.
+            Submitting shares your AI instruction, the original generated reply, and the Mailbox page with feedback reviewers.
             Your later edits and the source thread are not attached.
           </p>
           <div className="flex justify-center">

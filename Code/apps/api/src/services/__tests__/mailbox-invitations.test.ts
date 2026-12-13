@@ -4,8 +4,8 @@ import { __testUtils } from '../mailbox-invitations.js'
 describe('mailbox invitation timezone parsing', () => {
   it('uses timezone markers from the subject when the body lacks them', () => {
     const parsed = __testUtils.parseHumanReadableInvitation(
-      'Organizer: Pedro Lucas\nLocation: https://meet.google.com/example\nThis event has been updated.',
-      'Updated invitation from an unknown sender: 45B Web3 Workshop @ Tue Aug 11, 2026 18:30 - 19:15 (EEST) (recipient@example.com)',
+      'Organizer: Example Organizer\nLocation: https://meet.google.com/example\nThis event has been updated.',
+      'Updated invitation from an unknown sender: Example Workshop @ Tue Aug 11, 2026 18:30 - 19:15 (EEST) (recipient@example.com)',
       'calendar-notification@google.com',
     )
 
@@ -19,7 +19,7 @@ describe('mailbox invitation timezone parsing', () => {
       'BEGIN:VCALENDAR',
       'BEGIN:VEVENT',
       'UID:test-uid',
-      'SUMMARY:45B Web3 Workshop',
+      'SUMMARY:Example Workshop',
       'DTSTART;TZID=Europe/Tallinn:20260811T183000',
       'DTEND;TZID=Europe/Tallinn:20260811T191500',
       'END:VEVENT',
@@ -34,16 +34,16 @@ describe('mailbox invitation timezone parsing', () => {
 
 describe('detected appointment fallback', () => {
   const bookingBody = [
-    'Hea Tevo Kask,',
+    'Tere,',
     '',
     'Olete broneerinud:',
-    'Floating - 75 min, Floating at 20-08-2026 15:00. Appointment code: w6k5on7yk',
-    'Floating - 75 min, Floating at 20-08-2026 15:00. Appointment code: w6k5oo7sa',
+    'Example session - 75 min, Example venue at 20-08-2026 15:00. Appointment code: example1',
+    'Example session - 75 min, Example venue at 20-08-2026 15:00. Appointment code: example2',
     'Olete oodatud!',
   ].join('\n')
 
   it('creates a single suggestion from repeated identical date and time mentions', () => {
-    const parsed = __testUtils.parseDetectedAppointment(bookingBody, 'Broneeringu kinnitus', 'info@floating.ee')
+    const parsed = __testUtils.parseDetectedAppointment(bookingBody, 'Broneeringu kinnitus', 'sender@example.com')
 
     expect(parsed).not.toBeNull()
     expect(parsed?.startsAt).toBe('2026-08-20T15:00:00.000Z')
@@ -52,10 +52,10 @@ describe('detected appointment fallback', () => {
   })
 
   it('returns null when the text has a date but no time', () => {
-    expect(__testUtils.parseDetectedAppointment('Broneeritud 20-08-2026.', 'Kinnitus', 'info@floating.ee')).toBeNull()
+    expect(__testUtils.parseDetectedAppointment('Broneeritud 20-08-2026.', 'Kinnitus', 'sender@example.com')).toBeNull()
   })
 
   it('returns null when the text has a time but no date', () => {
-    expect(__testUtils.parseDetectedAppointment('Oleme avatud kell 15:00.', 'Info', 'info@floating.ee')).toBeNull()
+    expect(__testUtils.parseDetectedAppointment('Oleme avatud kell 15:00.', 'Info', 'sender@example.com')).toBeNull()
   })
 })

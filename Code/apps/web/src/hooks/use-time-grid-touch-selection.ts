@@ -6,7 +6,7 @@ export const TIME_GRID_TOUCH_HOLD_MS = 500
 interface TouchGridSelectionOptions {
   onPlace?: (dayIndex: number, minute: number) => void
   onStart: (dayIndex: number, minute: number, point: TouchPressPoint) => boolean
-  onMove: (dayIndex: number, anchorMinute: number, minute: number) => void
+  onMove: (minute: number, clientX: number) => void
   onFinish: () => void
   onCancel: () => void
   autoScroll: (clientY: number) => boolean
@@ -52,7 +52,7 @@ export function useTimeGridTouchSelection(options: TouchGridSelectionOptions) {
       suppressMouseUntilRef.current = Date.now() + 800
     }
     const update = () => {
-      optionsRef.current.onMove(dayIndex, anchorMinute, minuteAt(lastPoint.clientY))
+      optionsRef.current.onMove(minuteAt(lastPoint.clientY), lastPoint.clientX)
     }
     const scrollFrame = () => {
       frameId = null

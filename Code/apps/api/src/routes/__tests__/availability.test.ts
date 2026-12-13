@@ -129,6 +129,49 @@ describe('Availability Routes', () => {
       }))
     })
 
+    it('tags the saved row with the calendar type it was computed for', async () => {
+      mockSingle.mockResolvedValueOnce({ data: { id: 'cal-1', config: { hideDateNumbers: true } }, error: null })
+      mockSingle.mockResolvedValueOnce({ data: null, error: null })
+      mockSingle.mockResolvedValueOnce({ data: { time_slots: ['2026-06-08_09:00'] }, error: null })
+
+      const res = await request(app)
+        .post('/api/availability')
+        .send({ calendar_hash: 'abc123', username: 'TestUser', time_slots: ['2026-06-08_09:00'], any_week: true })
+
+      expect(res.status).toBe(200)
+      expect(mockUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({ time_slots: ['2026-06-08_09:00'], slot_format: 'weekly' }),
+        { onConflict: 'calendar_id,username' },
+      )
+    })
+
+    it('returns 409 without writing when the page was computed for the other calendar type', async () => {
+      mockSingle.mockResolvedValueOnce({ data: { id: 'cal-1', config: { hideDateNumbers: false } }, error: null })
+
+      const res = await request(app)
+        .post('/api/availability')
+        .send({ calendar_hash: 'abc123', username: 'TestUser', time_slots: ['2026-06-08_09:00'], any_week: true })
+
+      expect(res.status).toBe(409)
+      expect(res.body.error).toBe('CALENDAR_FORMAT_CHANGED')
+      expect(mockUpsert).not.toHaveBeenCalled()
+      expect(mockNotify).not.toHaveBeenCalled()
+    })
+
+    it('returns 409 when the calendar type changed between reading and writing', async () => {
+      mockSingle.mockResolvedValueOnce({ data: { id: 'cal-1', config: {} }, error: null })
+      mockSingle.mockResolvedValueOnce({ data: null, error: null })
+      mockSingle.mockResolvedValueOnce({ data: null, error: { code: 'CM409', message: 'Calendar availability format changed.' } })
+
+      const res = await request(app)
+        .post('/api/availability')
+        .send({ calendar_hash: 'abc123', username: 'TestUser', time_slots: ['2026-06-08_09:00'] })
+
+      expect(res.status).toBe(409)
+      expect(res.body.error).toBe('CALENDAR_FORMAT_CHANGED')
+      expect(mockNotify).not.toHaveBeenCalled()
+    })
+
     it('returns 400 when required fields are missing', async () => {
       const res = await request(app)
         .post('/api/availability')

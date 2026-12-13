@@ -7,6 +7,12 @@ import { sanitizeString, safeErrorMessage } from '../middleware/validation.js'
 
 const router: RouterType = Router()
 
+function getBotInviteUrl(): string | null {
+  const clientId = process.env.DISCORD_CLIENT_ID
+  if (!clientId) return null
+  return `https://discord.com/api/oauth2/authorize?client_id=${encodeURIComponent(clientId)}&permissions=${(3136n | (1n << 44n) | (1n << 20n)).toString()}&scope=bot%20applications.commands`
+}
+
 // All routes require authentication
 router.use(authMiddleware)
 
@@ -16,14 +22,14 @@ router.get('/integration', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { data, error } = await supabaseAdmin
       .from('discord_integrations')
-      .select('id, link_key, link_key_expires_at, discord_user_id, discord_username, discord_avatar, bot_verified, bot_verified_at, is_active, created_at')
+      .select('id, link_key, link_key_expires_at, discord_user_id, discord_username, discord_avatar, bot_verified, bot_verified_at, is_active, created_at, event_guild_cache, event_guild_cache_refreshed_at')
       .eq('user_id', req.userId!)
       .eq('is_active', true)
       .maybeSingle()
 
     if (error) throw error
 
-    res.json({ integration: data })
+    res.json({ integration: data, botInviteUrl: getBotInviteUrl() })
   } catch (err) {
     res.status(500).json({ error: safeErrorMessage(err) })
   }
@@ -61,7 +67,7 @@ router.post('/generate-key', async (req: AuthenticatedRequest, res: Response) =>
       integration: data,
       linkKey,
       expiresAt,
-      botInviteUrl: `https://discord.com/api/oauth2/authorize?client_id=${process.env.DISCORD_CLIENT_ID}&permissions=3136&scope=bot%20applications.commands`,
+      botInviteUrl: getBotInviteUrl(),
     })
   } catch (err) {
     res.status(500).json({ error: safeErrorMessage(err) })

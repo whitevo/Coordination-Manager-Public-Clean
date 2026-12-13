@@ -8,6 +8,12 @@ import { safeErrorMessage } from '../middleware/validation.js'
 import { redosReason } from '../services/safe-regex.js'
 
 const router: ReturnType<typeof Router> = Router()
+const IMAGE_SPAM_GROUP_ID = 'a0420000-0000-4000-8000-000000000001'
+const IMAGE_SPAM_GROUP_NAME = 'Cross-channel image spam'
+
+function isImageSpamGroup(id: unknown): boolean {
+  return typeof id === 'string' && id.toLowerCase() === IMAGE_SPAM_GROUP_ID
+}
 
 // All guardian routes require authentication
 router.use(authMiddleware)
@@ -106,6 +112,9 @@ router.put('/rule-groups/:id', async (req: AuthenticatedRequest, res: Response, 
 
   try {
     const { id } = req.params
+    if (isImageSpamGroup(id)) {
+      throw new ValidationError('Image spam is a system rule group. Configure its toggle and timeout in Server Settings.')
+    }
     const { name, description, is_enabled, action_delete_message, action_timeout_member, action_timeout_duration, action_ban_member } = req.body
 
     const updates: Record<string, unknown> = { updated_at: new Date().toISOString() }
@@ -142,6 +151,9 @@ router.delete('/rule-groups/:id', async (req: AuthenticatedRequest, res: Respons
 
   try {
     const { id } = req.params
+    if (isImageSpamGroup(id)) {
+      throw new ValidationError('The image spam system rule group cannot be deleted. Disable protection in Server Settings instead.')
+    }
     const { error } = await supabaseAdmin
       .from('guardian_rule_groups')
       .delete()
@@ -179,6 +191,9 @@ router.post('/rules', async (req: AuthenticatedRequest, res: Response, next: Nex
 
   try {
     const { group_id, pattern, pattern_type, description } = req.body
+    if (isImageSpamGroup(group_id)) {
+      throw new ValidationError('The image spam system rule group does not accept regex or wildcard rules.')
+    }
 
     if (!group_id || !pattern || typeof pattern !== 'string' || pattern.trim().length === 0) {
       return res.status(400).json({ error: 'group_id and pattern are required' })
@@ -228,6 +243,9 @@ router.post('/rules/bulk', async (req: AuthenticatedRequest, res: Response, next
 
   try {
     const { group_id, patterns, pattern_type, description } = req.body
+    if (isImageSpamGroup(group_id)) {
+      throw new ValidationError('The image spam system rule group does not accept regex or wildcard rules.')
+    }
 
     if (!group_id) {
       return res.status(400).json({ error: 'group_id and patterns are required' })
@@ -380,7 +398,11 @@ router.get('/flagged', async (req: AuthenticatedRequest, res: Response, next: Ne
         .from('guardian_flagged_messages')
         .select('id', { count: 'exact', head: true })
 
-      if (group_id && typeof group_id === 'string') countQuery = countQuery.eq('matched_rule_group_id', group_id)
+      if (group_id === 'image-spam') {
+        countQuery = countQuery.eq('matched_rule_group_id', IMAGE_SPAM_GROUP_ID)
+      } else if (group_id && typeof group_id === 'string') {
+        countQuery = countQuery.eq('matched_rule_group_id', group_id)
+      }
       if (author_ids && typeof author_ids === 'string') {
         const ids = author_ids.split(',').map(s => s.trim()).filter(Boolean)
         if (ids.length > 0) {
@@ -403,7 +425,9 @@ router.get('/flagged', async (req: AuthenticatedRequest, res: Response, next: Ne
       .order('flagged_at', { ascending: false })
       .range(Number(offset), Number(offset) + Number(limit) - 1)
 
-    if (group_id && typeof group_id === 'string') {
+    if (group_id === 'image-spam') {
+      query = query.eq('matched_rule_group_id', IMAGE_SPAM_GROUP_ID)
+    } else if (group_id && typeof group_id === 'string') {
       query = query.eq('matched_rule_group_id', group_id)
     }
 
@@ -550,7 +574,8 @@ router.get('/stats', async (req: AuthenticatedRequest, res: Response, next: Next
 
     const groupCounts: Record<string, { name: string; count: number }> = {}
     for (const row of flaggedByGroup || []) {
-      const key = row.matched_rule_group_id || 'unknown'
+      const key = row.matched_rule_group_id ||
+        (row.matched_rule_group_name === IMAGE_SPAM_GROUP_NAME ? IMAGE_SPAM_GROUP_ID : 'unknown')
       if (!groupCounts[key]) {
         groupCounts[key] = { name: row.matched_rule_group_name || 'Unknown', count: 0 }
       }
@@ -583,7 +608,9 @@ router.get('/stats', async (req: AuthenticatedRequest, res: Response, next: Next
     if (until && typeof until === 'string') {
       filteredUsersQuery = filteredUsersQuery.lte('flagged_at', until)
     }
-    if (group_id && typeof group_id === 'string') {
+    if (group_id === 'image-spam') {
+      filteredUsersQuery = filteredUsersQuery.eq('matched_rule_group_id', IMAGE_SPAM_GROUP_ID)
+    } else if (group_id && typeof group_id === 'string') {
       filteredUsersQuery = filteredUsersQuery.eq('matched_rule_group_id', group_id)
     }
     if (author_ids && typeof author_ids === 'string') {
@@ -826,7 +853,7 @@ router.get('/servers/:guildId/notification-channels', async (req: AuthenticatedR
 
     const { data, error } = await supabaseAdmin
       .from('guardian_bot_config')
-      .select('guild_id, guild_name, actions_log_channel_id, user_feedback_channel_id')
+      .select('guild_id, guild_name, actions_log_channel_id, user_feedback_channel_id, image_spam_enabled, image_spam_timeout_seconds')
       .eq('guild_id', guildId)
       .maybeSingle()
 
@@ -836,6 +863,8 @@ router.get('/servers/:guildId/notification-channels', async (req: AuthenticatedR
       guild_id: guildId,
       actions_log_channel_id: data?.actions_log_channel_id || null,
       user_feedback_channel_id: data?.user_feedback_channel_id || null,
+      image_spam_enabled: data?.image_spam_enabled ?? false,
+      image_spam_timeout_seconds: data?.image_spam_timeout_seconds ?? 60,
     })
   } catch (err) {
     next(err)
@@ -851,7 +880,16 @@ router.put('/servers/:guildId/notification-channels', async (req: AuthenticatedR
       return res.status(400).json({ error: 'Invalid guild_id' })
     }
 
-    const { actions_log_channel_id, user_feedback_channel_id } = req.body
+    const { actions_log_channel_id, user_feedback_channel_id, image_spam_enabled, image_spam_timeout_seconds } = req.body
+
+    if (image_spam_enabled !== undefined && typeof image_spam_enabled !== 'boolean') {
+      return res.status(400).json({ error: 'image_spam_enabled must be a boolean' })
+    }
+    if (image_spam_timeout_seconds !== undefined &&
+      (typeof image_spam_timeout_seconds !== 'number' || !Number.isInteger(image_spam_timeout_seconds) ||
+        image_spam_timeout_seconds < 1 || image_spam_timeout_seconds > 2419200)) {
+      return res.status(400).json({ error: 'image_spam_timeout_seconds must be an integer from 1 to 2419200 (28 days)' })
+    }
 
     // Allow null (clear) or a valid snowflake string
     function validate(value: unknown, label: string): string | null | undefined {
@@ -898,11 +936,13 @@ router.put('/servers/:guildId/notification-channels', async (req: AuthenticatedR
     }
     if (actionsId !== undefined) updates.actions_log_channel_id = actionsId
     if (feedbackId !== undefined) updates.user_feedback_channel_id = feedbackId
+    if (image_spam_enabled !== undefined) updates.image_spam_enabled = image_spam_enabled
+    if (image_spam_timeout_seconds !== undefined) updates.image_spam_timeout_seconds = image_spam_timeout_seconds
 
     const { data, error } = await supabaseAdmin
       .from('guardian_bot_config')
       .upsert(updates, { onConflict: 'guild_id' })
-      .select('guild_id, actions_log_channel_id, user_feedback_channel_id')
+      .select('guild_id, actions_log_channel_id, user_feedback_channel_id, image_spam_enabled, image_spam_timeout_seconds')
       .single()
 
     if (error) return res.status(500).json({ error: safeErrorMessage(error) })
@@ -1619,14 +1659,10 @@ router.get('/timeseries', async (req: AuthenticatedRequest, res: Response, next:
       const bucketEnd = bucketStart + bucketMs
       const bucketDate = new Date(bucketStart)
 
-      let label: string
-      if (mode === 'hourly') {
-        label = bucketDate.toISOString().slice(0, 16) // "2026-04-01T14:00"
-      } else if (mode === 'daily') {
-        label = bucketDate.toISOString().slice(0, 10) // "2026-04-01"
-      } else {
-        label = bucketDate.toISOString().slice(0, 16)
-      }
+      // Full ISO instant (UTC) of the bucket start. Slicing to a UTC date or
+      // UTC hour here shifted labels by the client's UTC offset (chart dates
+      // appeared days behind); the client formats this in its own timezone.
+      const label = bucketDate.toISOString()
 
       let scanned = 0
       for (const row of scannedRows || []) {
@@ -1733,9 +1769,8 @@ router.get('/actions-timeseries', async (req: AuthenticatedRequest, res: Respons
       const bucketStart = startTime + i * bucketMs
       const bucketEnd = bucketStart + bucketMs
       const bucketDate = new Date(bucketStart)
-      const label = mode === 'daily'
-        ? bucketDate.toISOString().slice(0, 10)
-        : bucketDate.toISOString().slice(0, 16)
+      // Full ISO instant (UTC); see /timeseries bucket labelling note.
+      const label = bucketDate.toISOString()
       let del = 0, mute = 0, ban = 0, failed = 0
       for (const row of rows || []) {
         const t = new Date(row.created_at).getTime()

@@ -280,7 +280,7 @@ export function groupByCountry(entries: TimezoneEntry[]): Record<string, Timezon
 /** Detect user's local IANA timezone */
 export function detectLocalTimezone(): string {
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
   } catch {
     return 'UTC'
   }
